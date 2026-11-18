@@ -651,6 +651,26 @@ static void tune(Engine* e) {
     say("server: tune K %d theta %.2f wait %d us", k, (double)th, e->wait_us);
 }
 
+// The model a request names (NULL or "" = the loaded one): loaded first (~40 s for the 9B), unless loaded.
+// 0 = it answers; -1 = it does not (the error is sent)
+static int switch_model(ServerConfig* cfg, int fd, const char* want) {
+    if (!want || !*want || !strcmp(want, cfg->model)) return 0;
+    if (!model_exists(want)) {
+        reply_error(fd, 404, "model_not_found", "no such model on the console (GET /v1/models lists them)");
+        return -1;
+    }
+    say("server: %s instead of %s", want, cfg->model);
+    cached = snap_n = 0;
+    uint32_t* nc = NULL;
+    if (cfg->load(cfg, want) || !(nc = realloc(cache, (cfg->eng->ctx_limit + 32) * sizeof(uint32_t)))) {
+        reply_error(fd, 500, "server_error", cfg->eng->error[0] ? cfg->eng->error : "the model did not load");
+        return -1;
+    }
+    cache = nc;
+    say("server: %s answers, context %u", cfg->model, cfg->eng->ctx_limit);
+    return 0;
+}
+
 static void completions(ServerConfig* cfg, ServerStatus* st, int fd, const char* body, size_t len) {
     Engine* e = cfg->eng;
     tune(e);
@@ -666,24 +686,11 @@ static void completions(ServerConfig* cfg, ServerStatus* st, int fd, const char*
         request_free(&r);
         return;
     }
-    const char* want_model = r.model.p ? r.model.p : "";
-    if (*want_model && strcmp(want_model, cfg->model)) {   // another model: loaded first (~40 s for the 9B), unless loaded
-        if (!model_exists(want_model)) {
-            reply_error(fd, 404, "model_not_found", "no such model on the console (GET /v1/models lists them)");
-            request_free(&r);
-            return;
-        }
-        say("server: %s instead of %s", want_model, cfg->model);
-        cached = snap_n = 0;
-        uint32_t* nc = NULL;
-        if (cfg->load(cfg, want_model) || !(nc = realloc(cache, (cfg->eng->ctx_limit + 32) * sizeof(uint32_t)))) {
-            reply_error(fd, 500, "server_error", cfg->eng->error[0] ? cfg->eng->error : "the model did not load");
-            request_free(&r);
-            return;
-        }
-        cache = nc, e = cfg->eng;
-        say("server: %s answers, context %u", cfg->model, cfg->eng->ctx_limit);
+    if (switch_model(cfg, fd, r.model.p)) {
+        request_free(&r);
+        return;
     }
+    e = cfg->eng;
     int max = (int)e->ctx_limit + 32;   // (the cache has the same size)
     uint32_t* ids = malloc(max * sizeof(uint32_t));
     int n = ids ? render(cfg, &r, ids, max) : max;
@@ -754,6 +761,368 @@ static void completions(ServerConfig* cfg, ServerStatus* st, int fd, const char*
     free(o.text.p);
     free(ids);
     request_free(&r);
+}
+
+// ---- decisions (the strands decider) -------------------------------------------------------------------------
+// POST /v1/systemone, as aikit's bin/systemone.py: a model folder with a decider.bin (pc/convert_decider.py) answers
+// "choice" and "noul" questions about a state. Each question's prompt is the state, the question and its options
+// one per line; the pointer head scores the final hidden state at the end of each option's line against the one at
+// the end of the prompt. The prompt runs in pieces that end where those states are read; the state goes in once
+// and its DeltaNet state is put back (cfg->snap) before each question.
+
+#define DEC_MAXQ 32           // questions per request
+#define DEC_MAXO 64           // options per question
+
+typedef struct {
+    uint32_t hidden, rows, max_tokens;
+    float temp[2];            // choice, noul
+    float *norm_w, *norm_b, *qw, *qb, *kw, *kb;
+    char model[64];           // the folder it came from
+} Head;
+
+static Head head;
+
+// The loaded model's head, read once per model. 0 = there is one.
+static int head_load(const char* model) {
+    if (head.qw && !strcmp(head.model, model)) return 0;
+    free(head.norm_w);
+    memset(&head, 0, sizeof(head));
+    char p[160];
+    snprintf(p, sizeof(p), MODELS_DIR "/%s/decider.bin", model);
+    int f = open(p, O_RDONLY);
+    if (f < 0) return -1;
+    uint8_t h[24];
+    int ok = read(f, h, 24) == 24 && !memcmp(h, "PDEC", 4);
+    if (ok) {
+        memcpy(&head.hidden, h + 4, 12), memcpy(head.temp, h + 16, 8);
+        size_t H = head.hidden, R = head.rows, n = 2 * H + 2 * R * H + 2 * R;
+        float* w = H && R ? malloc(n * 4) : NULL;
+        ok = w && read(f, w, n * 4) == (ssize_t)(n * 4);
+        if (ok) {
+            head.norm_w = w, head.norm_b = w + H, head.qw = w + 2 * H, head.qb = head.qw + R * H;
+            head.kw = head.qb + R, head.kb = head.kw + R * H;
+            snprintf(head.model, sizeof(head.model), "%s", model);
+        } else
+            free(w);
+    }
+    close(f);
+    if (!ok) memset(&head, 0, sizeof(head));
+    return ok ? 0 : -1;
+}
+
+typedef struct {
+    Buf name, instr;
+    int type;                 // 0 choice, 1 noul, -1 neither
+    int n;                    // options
+    Buf key[DEC_MAXO], desc[DEC_MAXO];
+    int too_many;
+    Buf text;                 // the prompt's question part
+    size_t span[DEC_MAXO][2]; // each option line's bytes in text
+} Question;
+
+typedef struct {
+    Buf state, model;
+    Question* q;
+    int n, too_many, bad;
+} Decide;
+
+static int crit_field(Json* j, const char* key, void* user) {
+    Question* q = user;
+    if (q->n == DEC_MAXO) {
+        q->too_many = 1;
+        return j_skip(j);
+    }
+    int i = q->n++;
+    buf_puts(&q->key[i], key);
+    return j_peek(j) == '"' ? j_str(j, &q->desc[i]) : j_skip(j);   // (null or anything else: no description)
+}
+
+// noul: the options "false" and "true", described as the criteria say, else as decide.py's NOUL_CRITERIA
+static void noul_options(Question* q) {
+    static const char* def[2] = {"the statement does not hold for this state", "the statement holds for this state"};
+    Buf key[2] = {{0}, {0}}, desc[2] = {{0}, {0}};
+    for (int o = 0; o < 2; o++) {
+        buf_puts(&key[o], o ? "true" : "false");
+        int k = -1;
+        for (int i = 0; i < q->n; i++)
+            if (q->key[i].p && !strcmp(q->key[i].p, key[o].p)) k = i;
+        if (k < 0) buf_puts(&desc[o], def[o]);
+        else if (q->desc[k].p) buf_puts(&desc[o], q->desc[k].p);
+    }
+    for (int i = 0; i < q->n; i++) free(q->key[i].p), free(q->desc[i].p), q->key[i] = q->desc[i] = (Buf){0};
+    q->key[0] = key[0], q->key[1] = key[1], q->desc[0] = desc[0], q->desc[1] = desc[1];
+    q->n = 2, q->too_many = 0;
+}
+
+static int question_field(Json* j, const char* key, void* user) {
+    Question* q = user;
+    if (!strcmp(key, "type")) {
+        Buf t = {0};
+        if (j_peek(j) != '"') return j_skip(j);
+        if (!j_str(j, &t)) return 0;
+        q->type = t.p && !strcmp(t.p, "choice") ? 0 : t.p && !strcmp(t.p, "noul") ? 1 : -1;
+        free(t.p);
+        return 1;
+    }
+    if (!strcmp(key, "instructions")) return j_peek(j) == '"' ? j_str(j, &q->instr) : j_skip(j);
+    if (!strcmp(key, "criteria")) return j_peek(j) == '{' ? j_object(j, crit_field, q) : j_skip(j);
+    return j_skip(j);
+}
+
+static int questions_field(Json* j, const char* key, void* user) {
+    Decide* r = user;
+    if (r->n == DEC_MAXQ) {
+        r->too_many = 1;
+        return j_skip(j);
+    }
+    Question* q = &r->q[r->n++];
+    buf_puts(&q->name, key);
+    q->type = -1;
+    if (j_peek(j) != '{') return r->bad = 1, j_skip(j);
+    if (!j_object(j, question_field, q)) return 0;
+    if (q->type == 1) noul_options(q);
+    return 1;
+}
+
+static int decide_field(Json* j, const char* key, void* user) {
+    Decide* r = user;
+    if (!strcmp(key, "state")) {
+        if (j_peek(j) == '"') return j_str(j, &r->state);
+        const char* s = j->p;   // anything else: its JSON text
+        if (!j_skip(j)) return 0;
+        buf_put(&r->state, s, j->p - s);
+        return 1;
+    }
+    if (!strcmp(key, "model")) return j_peek(j) == '"' ? j_str(j, &r->model) : j_skip(j);
+    if (!strcmp(key, "questions")) return j_peek(j) == '{' ? j_object(j, questions_field, r) : j_skip(j);
+    return j_skip(j);
+}
+
+static int is_space(char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v'; }
+
+// s without the white space at both ends (Python's strip)
+static void put_stripped(Buf* b, const char* s, size_t n) {
+    while (n && is_space(*s)) s++, n--;
+    while (n && is_space(s[n - 1])) n--;
+    buf_put(b, s, n);
+}
+
+// The question part of the prompt (decide.py _render): the option lines' spans in q->span
+static void dec_render(Question* q) {
+    Buf* t = &q->text;
+    buf_printf(t, "<question type=\"%s\">\n%s\n", q->type ? "noul" : "choice",
+               q->type ? "Decide whether the statement is true of the state." : "Select exactly one option.");
+    put_stripped(t, q->instr.p, q->instr.n);
+    buf_puts(t, "\n<options>\n");
+    for (int i = 0; i < q->n; i++) {
+        q->span[i][0] = t->n;
+        buf_printf(t, "%d. ", i + 1);
+        buf_put(t, q->key[i].p ? q->key[i].p : "", q->key[i].n);
+        const char* d = q->desc[i].p ? q->desc[i].p : "";
+        for (int first = 1; *d;) {   // the description's words, one space between them
+            while (is_space(*d)) d++;
+            const char* w = d;
+            while (*d && !is_space(*d)) d++;
+            if (d > w) buf_puts(t, first ? " \xe2\x80\x94 " : " "), buf_put(t, w, d - w), first = 0;
+        }
+        q->span[i][1] = t->n;
+        buf_puts(t, "\n");
+    }
+    buf_puts(t, "</options>\n</question>\n<answer>");
+}
+
+// The pointer head over hidden[0..n] (the option ends, then the prompt's end): the probability of each option
+static void dec_head(const float* hidden, int n, float temp, double* prob) {
+    uint32_t H = head.hidden, R = head.rows;
+    float* x = malloc((size_t)(n + 1) * H * 4);
+    float* q = malloc(R * 4);
+    float* wq = calloc(H, 4);
+    for (int i = 0; i <= n; i++) {   // LayerNorm (eps 1e-5)
+        const float* h = hidden + (size_t)i * H;
+        double m = 0, v = 0;
+        for (uint32_t k = 0; k < H; k++) m += h[k];
+        m /= H;
+        for (uint32_t k = 0; k < H; k++) v += (h[k] - m) * (h[k] - m);
+        float s = (float)(1.0 / sqrt(v / H + 1e-5));
+        for (uint32_t k = 0; k < H; k++) x[(size_t)i * H + k] = (float)(h[k] - m) * s * head.norm_w[k] + head.norm_b[k];
+    }
+    const float* last = x + (size_t)n * H;
+    double bq = 0;
+    for (uint32_t r = 0; r < R; r++) {   // q = Wq x + bq; then k_i . q = x_i . (Wk^T q) + bk . q
+        const float* w = head.qw + (size_t)r * H;
+        double s = head.qb[r];
+        for (uint32_t k = 0; k < H; k++) s += w[k] * last[k];
+        q[r] = (float)s, bq += head.kb[r] * s;
+        const float* wk = head.kw + (size_t)r * H;
+        for (uint32_t k = 0; k < H; k++) wq[k] += q[r] * wk[k];
+    }
+    double scale = sqrt((double)R) * temp, top = -1e300, sum = 0;
+    for (int i = 0; i < n; i++) {
+        double s = bq;
+        for (uint32_t k = 0; k < H; k++) s += x[(size_t)i * H + k] * wq[k];
+        prob[i] = s / scale;
+        if (prob[i] > top) top = prob[i];
+    }
+    for (int i = 0; i < n; i++) sum += prob[i] = exp(prob[i] - top);
+    for (int i = 0; i < n; i++) prob[i] /= sum;
+    free(x), free(q), free(wq);
+}
+
+static void decide_free(Decide* r) {
+    for (int i = 0; i < r->n; i++) {
+        Question* q = &r->q[i];
+        free(q->name.p), free(q->instr.p), free(q->text.p);
+        for (int k = 0; k < DEC_MAXO; k++) free(q->key[k].p), free(q->desc[k].p);
+    }
+    free(r->q), free(r->state.p), free(r->model.p);
+}
+
+static void systemone(ServerConfig* cfg, int fd, const char* body, size_t len) {
+    Decide r = {{0}, {0}, calloc(DEC_MAXQ, sizeof(Question)), 0, 0, 0};
+    Json j = {body, body + len, 0};
+    char why[160] = "";
+    if (!r.q || !j_object(&j, decide_field, &r) || j_peek(&j) != -1) snprintf(why, sizeof(why), "the body is not valid JSON");
+    else if (!r.n) snprintf(why, sizeof(why), "questions must name at least one question");
+    else if (r.too_many) snprintf(why, sizeof(why), "at most %d questions", DEC_MAXQ);
+    for (int i = 0; !why[0] && i < r.n; i++) {
+        Question* q = &r.q[i];
+        const char* name = q->name.p ? q->name.p : "";
+        if (r.bad || !q->instr.n) snprintf(why, sizeof(why), "question '%.60s' needs instructions", name);
+        else if (q->type < 0) snprintf(why, sizeof(why), "question '%.60s': strands answers noul and choice", name);
+        else if (q->too_many) snprintf(why, sizeof(why), "question '%.60s': at most %d options", name, DEC_MAXO);
+        else if (q->n < 2) snprintf(why, sizeof(why), "question '%.60s': a choice needs at least two options", name);
+    }
+    if (why[0]) {
+        reply_error(fd, 400, "invalid_request_error", why);
+        decide_free(&r);
+        return;
+    }
+    if (switch_model(cfg, fd, r.model.p)) {
+        decide_free(&r);
+        return;
+    }
+    if (head_load(cfg->model)) {
+        reply_error(fd, 400, "invalid_request_error", "the loaded model is not a decider (no decider.bin)");
+        decide_free(&r);
+        return;
+    }
+    Engine* e = cfg->eng;
+    double t0 = now_s();
+    int window = (int)(head.max_tokens < e->ctx_limit ? head.max_tokens : e->ctx_limit - 1);
+    uint32_t* ids = malloc((size_t)window * 4 * (DEC_MAXQ + 1));
+    uint32_t* qids = ids + window;   // each question's tokens (window each)
+    int nq[DEC_MAXQ], longest = 0;
+    for (int i = 0; i < r.n && ids; i++) {
+        dec_render(&r.q[i]);
+        nq[i] = tok_encode(cfg->tok, r.q[i].text.p, qids + (size_t)i * window, window);
+        if (nq[i] > longest) longest = nq[i];
+    }
+    Buf st = {0};
+    buf_puts(&st, "<state>\n");
+    put_stripped(&st, r.state.p ? r.state.p : "", r.state.n);
+    buf_puts(&st, "\n</state>\n");
+    int ns = 0, budget = window - longest;   // a long state loses its end
+    if (ids && budget > 0) {
+        uint32_t* all = malloc(((size_t)st.n + 1) * 4);   // (at most a token per byte)
+        int n = all ? tok_encode(cfg->tok, st.p, all, (int)st.n + 1) : 0;
+        ns = n < budget ? n : budget;
+        if (all) memcpy(ids, all, (size_t)ns * 4);
+        free(all);
+    }
+    free(st.p);
+    if (!ids || budget <= 0 || longest >= window) {
+        reply_error(fd, ids ? 400 : 500, ids ? "invalid_request_error" : "server_error",
+                    ids ? "the questions do not fit the model's window" : "out of memory");
+        free(ids);
+        decide_free(&r);
+        return;
+    }
+    // The state once; before each question its DeltaNet state again (snap), else the state again
+    cached = snap_n = 0;   // (the chat's cache is overwritten)
+    uint32_t next;
+    int failed = 0, total = 0, saved = 0;
+    float* hidden = malloc((size_t)(DEC_MAXO + 1) * head.hidden * 4);
+    double prob[DEC_MAXO];
+    Buf b = {0};
+    buf_puts(&b, "{\"model\":");
+    json_str(&b, cfg->model, strlen(cfg->model));
+    buf_puts(&b, ",\"answers\":{");
+    engine_reset(e);
+    failed = !hidden || (ns && engine_run(e, ids, ns, 0, 0.0f, 0, &next));
+    saved = !failed && ns && cfg->snap && !engine_state_copy(e, cfg->snap, 1);
+    for (int i = 0; !failed && i < r.n; i++) {
+        Question* q = &r.q[i];
+        const uint32_t* t = qids + (size_t)i * window;
+        if (i) {
+            if (saved) failed = engine_state_copy(e, cfg->snap, 0) != 0;
+            else engine_reset(e), failed = ns && engine_run(e, ids, ns, 0, 0.0f, 0, &next);
+        }
+        // Each option's last token wholly inside its line, then the prompt's end: run up to it, read the final norm
+        int from = 0, at = 0;
+        size_t pos = 0;   // the bytes before token at
+        for (int o = 0; !failed && o <= q->n; o++) {
+            int end = nq[i] - 1;
+            if (o < q->n) {
+                size_t start = q->span[o][0], stop = q->span[o][1], p = pos;
+                end = -1;
+                for (int k = at; k < nq[i]; k++) {
+                    const uint8_t* piece;
+                    size_t len = (size_t)tok_piece(cfg->tok, t[k], &piece);
+                    if (p >= start && p + len <= stop) end = k;
+                    if (p + len >= stop) break;
+                    p += len;
+                }
+                if (end < from) {
+                    snprintf(e->error, sizeof(e->error), "option %d of '%.60s' has no token of its own", o + 1,
+                             q->name.p ? q->name.p : "");
+                    failed = 1;
+                    break;
+                }
+            }
+            if (engine_run(e, t + from, end + 1 - from, ns + from, 0.0f, 0, &next)) {
+                failed = 1;
+                break;
+            }
+            const volatile float* x = (const volatile float*)(uintptr_t)e->xn;
+            for (uint32_t k = 0; k < head.hidden; k++) hidden[(size_t)o * head.hidden + k] = x[k];
+            for (; at <= end; at++) {
+                const uint8_t* piece;
+                pos += (size_t)tok_piece(cfg->tok, t[at], &piece);
+            }
+            from = end + 1;
+        }
+        if (failed) break;
+        total += ns + nq[i];
+        dec_head(hidden, q->n, head.temp[q->type], prob);
+        buf_puts(&b, i ? "," : "");
+        json_str(&b, q->name.p ? q->name.p : "", q->name.n);
+        if (q->type == 1) {
+            buf_printf(&b, ":{\"type\":\"noul\",\"noul\":%.17g}", prob[1]);
+            continue;
+        }
+        int best = 0;
+        for (int o = 1; o < q->n; o++)
+            if (prob[o] > prob[best]) best = o;
+        buf_puts(&b, ":{\"type\":\"choice\",\"choice\":");
+        json_str(&b, q->key[best].p ? q->key[best].p : "", q->key[best].n);
+        buf_puts(&b, ",\"probabilities\":{");
+        for (int o = 0; o < q->n; o++) {
+            buf_puts(&b, o ? "," : "");
+            json_str(&b, q->key[o].p ? q->key[o].p : "", q->key[o].n);
+            buf_printf(&b, ":%.17g", prob[o]);
+        }
+        buf_printf(&b, "},\"confidence\":%.17g}", (q->n * prob[best] - 1) / (q->n - 1));
+    }
+    if (failed) {
+        say("server: systemone: %s", e->error);
+        reply_error(fd, 500, "server_error", e->error[0] ? e->error : "out of memory");
+    } else {
+        buf_printf(&b, "},\"usage\":{\"input_tokens\":%d,\"output_tokens\":0}}", total);
+        reply_json(fd, 200, &b);
+        say("server: systemone: %d questions, %d tokens in %.2f s", r.n, total, now_s() - t0);
+    }
+    free(b.p), free(hidden), free(ids);
+    decide_free(&r);
 }
 
 // ---- embeddings ---------------------------------------------------------------------------------------------------
@@ -957,6 +1326,9 @@ static void route(ServerConfig* cfg, ServerStatus* st, Conn* c) {
     } else if (plen == 14 && memcmp(path, "/v1/embeddings", 14) == 0) {
         if (post) embeddings(cfg, c->fd, c->buf + c->head, c->body);
         else reply_error(c->fd, 405, "method_not_allowed", "use POST for /v1/embeddings");
+    } else if (plen == 13 && memcmp(path, "/v1/systemone", 13) == 0) {
+        if (post) systemone(cfg, c->fd, c->buf + c->head, c->body);
+        else reply_error(c->fd, 405, "method_not_allowed", "use POST for /v1/systemone");
     } else if (plen == 20 && memcmp(path, "/v1/chat/completions", 20) == 0) {
         if (post) completions(cfg, st, c->fd, c->buf + c->head, c->body);
         else reply_error(c->fd, 405, "method_not_allowed", "use POST for /v1/chat/completions");
