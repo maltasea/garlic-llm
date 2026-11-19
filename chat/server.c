@@ -213,10 +213,11 @@ static void models(ServerConfig* cfg, int fd) {
     model_entry(&b, cfg->model, &first);
     if (strcmp(cfg->model, MODEL_ID) && builtin_exists()) model_entry(&b, MODEL_ID, &first);
     if (cfg->embed_model[0]) model_entry(&b, cfg->embed_model, &first);
+    if (cfg->rerank_model[0]) model_entry(&b, cfg->rerank_model, &first);
     DIR* d = opendir(MODELS_DIR);
     for (struct dirent* x; d && (x = readdir(d));)
         if (strcmp(x->d_name, cfg->model) && strcmp(x->d_name, MODEL_ID) && strcmp(x->d_name, cfg->embed_model) &&
-            model_exists(x->d_name))
+            strcmp(x->d_name, cfg->rerank_model) && model_exists(x->d_name))
             model_entry(&b, x->d_name, &first);
     if (d) closedir(d);
     buf_puts(&b, "]}");
@@ -1242,6 +1243,95 @@ static void embeddings(ServerConfig* cfg, int fd, const char* body, size_t len) 
     free(r.in), free(r.model.p), free(r.format.p);
 }
 
+// ---- rerank -------------------------------------------------------------------------------------------------------
+
+typedef struct {
+    Embed docs;         // the documents (docs.model: the model)
+    Buf query;
+    long top_n;         // -1 = all
+    int with_docs;      // return_documents
+} Rerank;
+
+static int rerank_field(Json* j, const char* key, void* user) {
+    Rerank* r = user;
+    double v;
+    if (j_peek(j) == 'n') return j_lit(j, "null");
+    if (!strcmp(key, "documents") || !strcmp(key, "texts")) return embed_field(j, "input", &r->docs);
+    if (!strcmp(key, "model")) return embed_field(j, key, &r->docs);
+    if (!strcmp(key, "query")) return j_peek(j) == '"' ? j_str(j, &r->query) : j_skip(j);
+    if (!strcmp(key, "top_n")) {
+        if (!j_num(j, &v)) return 0;
+        r->top_n = v < 0 ? 0 : (long)v;
+        return 1;
+    }
+    if (!strcmp(key, "return_documents")) {
+        r->with_docs = j_peek(j) == 't';
+        return j_skip(j);
+    }
+    return j_skip(j);
+}
+
+typedef struct {
+    int index;
+    float score;
+} Ranked;
+
+static int by_score(const void* a, const void* b) {
+    float x = ((const Ranked*)a)->score, y = ((const Ranked*)b)->score;
+    return x < y ? 1 : x > y ? -1 : ((const Ranked*)a)->index - ((const Ranked*)b)->index;
+}
+
+// POST /v1/rerank (and /rerank), as llama.cpp and Jina: query, documents (strings), top_n, return_documents ->
+// results by relevance_score, highest first
+static void rerank(ServerConfig* cfg, int fd, const char* body, size_t len) {
+    Rerank r = {{NULL, 0, 0, 0, {0}, {0}, -1}, {0}, -1, 0};
+    Json j = {body, body + len, 0};
+    int ok = j_object(&j, rerank_field, &r) && j_peek(&j) == -1;
+    const char* why = !ok ? "the body is not valid JSON" : r.docs.not_text ? "documents: only strings"
+                    : !r.query.p ? "query is missing" : !r.docs.n ? "documents is missing or empty" : NULL;
+    int code = 400;
+    const char* type = "invalid_request_error";
+    if (!why && !cfg->rerank_model[0]) why = "no rerank model on the console", code = 404, type = "model_not_found";
+    if (!why && r.docs.model.p && r.docs.model.p[0] && strcmp(r.docs.model.p, cfg->rerank_model))
+        why = "no such rerank model (GET /v1/models lists them)", code = 404, type = "model_not_found";
+    Ranked* rk = malloc((r.docs.n ? r.docs.n : 1) * sizeof(Ranked));
+    if (!why && !rk) why = "out of memory", code = 500, type = "server_error";
+    int total = 0;
+    double t0 = now_s();
+    for (int i = 0; !why && i < r.docs.n; i++) {
+        int nt = 0;
+        rk[i].index = i;
+        if (cfg->rerank(cfg, r.query.p, r.docs.in[i].p, &rk[i].score, &nt))
+            why = "the rerank failed", code = 500, type = "server_error";
+        total += nt;
+    }
+    if (why) {
+        reply_error(fd, code, type, why);
+    } else {
+        qsort(rk, r.docs.n, sizeof(Ranked), by_score);
+        int n = r.top_n >= 0 && r.top_n < r.docs.n ? (int)r.top_n : r.docs.n;
+        Buf b = {0};
+        buf_printf(&b, "{\"object\":\"list\",\"model\":\"%s\",\"results\":[", cfg->rerank_model);
+        for (int i = 0; i < n; i++) {
+            buf_printf(&b, "%s{\"index\":%d,\"relevance_score\":%.7g", i ? "," : "", rk[i].index, (double)rk[i].score);
+            if (r.with_docs) {
+                const Buf* d = &r.docs.in[rk[i].index];
+                buf_puts(&b, ",\"document\":{\"text\":");
+                json_str(&b, d->p, strlen(d->p));
+                buf_puts(&b, "}");
+            }
+            buf_puts(&b, "}");
+        }
+        buf_printf(&b, "],\"usage\":{\"prompt_tokens\":%d,\"total_tokens\":%d}}", total, total);
+        reply_json(fd, 200, &b);
+        free(b.p);
+        say("server: rerank %d documents, %d tokens in %.2f s", r.docs.n, total, now_s() - t0);
+    }
+    free(rk);
+    for (int i = 0; i < r.docs.n; i++) free(r.docs.in[i].p);
+    free(r.docs.in), free(r.docs.model.p), free(r.docs.format.p), free(r.query.p);
+}
+
 // ---- one connection --------------------------------------------------------------------------------------------
 
 typedef struct {
@@ -1326,6 +1416,9 @@ static void route(ServerConfig* cfg, ServerStatus* st, Conn* c) {
     } else if (plen == 14 && memcmp(path, "/v1/embeddings", 14) == 0) {
         if (post) embeddings(cfg, c->fd, c->buf + c->head, c->body);
         else reply_error(c->fd, 405, "method_not_allowed", "use POST for /v1/embeddings");
+    } else if ((plen == 10 && memcmp(path, "/v1/rerank", 10) == 0) || (plen == 7 && memcmp(path, "/rerank", 7) == 0)) {
+        if (post) rerank(cfg, c->fd, c->buf + c->head, c->body);
+        else reply_error(c->fd, 405, "method_not_allowed", "use POST for /v1/rerank");
     } else if (plen == 13 && memcmp(path, "/v1/systemone", 13) == 0) {
         if (post) systemone(cfg, c->fd, c->buf + c->head, c->body);
         else reply_error(c->fd, 405, "method_not_allowed", "use POST for /v1/systemone");

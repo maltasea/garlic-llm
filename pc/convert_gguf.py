@@ -1,4 +1,4 @@
-"""A Qwen3 model (chat, or Qwen3-Embedding) or an LFM2 chat model (LFM2.5) in GGUF (F32 / F16 / BF16 / Q8_0 / K-quants)
+"""A Qwen3 model (chat, Qwen3-Embedding or Qwen3-Reranker) or an LFM2 chat model (LFM2.5) in GGUF (F32 / F16 / BF16 / Q8_0 / K-quants)
 -> a model folder for the PS4 (chat/server.h MODELS_DIR). The embedder is served at /v1/embeddings next to the chat
 model; LFM2 is a chat model ("PML2": its short-conv layers, 64-dim heads, a CHAT_SEQ context):
   weights.bin   PMDL; the embedder's matrices in q8 (fmt 9: GGUF's Q8_0 values as they are), a chat model's in q4;
@@ -7,11 +7,15 @@ model; LFM2 is a chat model ("PML2": its short-conv layers, 64-dim heads, a CHAT
   kernels.bin   shaders/qwen3.cl with MAX_SEQ = EMB_SEQ (head_dim 128) and the batched prompt (PREFILL)
   tokenizer.bin from the GGUF's vocabulary and merges (as pc/export_chat.py export_tokenizer)
   embedding.txt "last": pooling (the final norm's output at the last token, then L2 norm); marks the folder
+  rerank.bin    Qwen3-Reranker instead of embedding.txt (served at /v1/rerank): PRRK, hidden, im_start, im_end, think,
+                think_end, then cls.output's "yes" row minus its "no" row (float32 [hidden]): the score is
+                sigmoid(that . the final norm's output at the last token), llama.cpp's softmax over (yes, no)
 A chat model's matrices: Q8_0 is unpacked exactly (int8 * fp16 scale), then quantized to q4 with the least-error scale
 per block (pc/q4.py quantize_q4_mse). The embedder's: Q8_0 copied (int8 rows, then the fp16 scales), anything else
 quantized to Q8_0 as llama.cpp does (d = max |w| / 127).
 
   .venv/bin/python pc/convert_gguf.py ~/models/Qwen3-Embedding-0.6B-Q8_0.gguf [--id qwen3-embedding-0.6b]
+  .venv/bin/python pc/convert_gguf.py ~/models/qwen3-reranker-0.6b-q8_0.gguf     [--id qwen3-reranker-0.6b]
   .venv/bin/python pc/convert_gguf.py ~/models/LFM2.5-2.6B-QAD-Q4_0.gguf [--id=lfm2.5-2.6b] [--ctx=2048]
   .venv/bin/python pc/convert_gguf.py ~/models/Qwen3-4B-Instruct-2507-Q4_K_M.gguf --id=qwen3-4b-2507 [--ctx=4096]
       -> models/ps4/<id>/
@@ -154,6 +158,7 @@ def main():
     assert arch in ("qwen3", "lfm2"), f"{arch}: only Qwen3 (chat or Qwen3-Embedding) and LFM2 so far"
     lfm = arch == "lfm2"
     chat = lfm or "qwen3.pooling_type" not in meta   # (an embedding model has a pooling type)
+    rerank = meta.get("qwen3.pooling_type") == 4      # (rank: Qwen3-Reranker, cls.output = the yes / no rows)
     mid = next((a.split("=", 1)[1] for a in sys.argv if a.startswith("--id=")),
                src.stem.lower().replace("-q8_0", "").replace("-q4_k_m", "").replace("-f16", "").replace("-bf16", ""))
     out = ROOT / "models" / "ps4" / mid
@@ -257,7 +262,14 @@ def main():
         head += struct.pack("<8I", full_mask, toks.index("<|im_start|>"), meta["tokenizer.ggml.bos_token_id"],
                             toks.index("<think>"), toks.index("</think>"), 0, 0, 0)
     (out / "model.idx").write_bytes(head + b"".join(struct.pack("<QQIIQI", *recs[k]) for k in order))
-    if not chat:
+    if rerank:
+        assert meta["qwen3.classifier.output_labels"] == ["yes", "no"]
+        cls = get("cls.output.weight")
+        ids = [toks.index(t) for t in ("<|im_start|>", "<|im_end|>", "<think>", "</think>")]
+        (out / "rerank.bin").write_bytes(struct.pack("<4s5I", b"PRRK", hidden, *ids) +
+                                         (cls[0] - cls[1]).astype(np.float32).tobytes())
+        (out / "embedding.txt").unlink(missing_ok=True)
+    elif not chat:
         (out / "embedding.txt").write_text(json.dumps({"pooling": "last", "eos": eos, "max_tokens": EMB_SEQ}))
     print(f"\n{len(copied)} of {1 + 4 * n_layers} matrices copied as they are ({'Q4_0' if chat else 'Q8_0'})")
     print(f"\n{mid}/weights.bin: {size / 2**20:.0f} MiB ({n_layers} layers, hidden {hidden}, heads {n_heads}/{n_kv} x "

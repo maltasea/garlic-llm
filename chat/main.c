@@ -170,9 +170,11 @@ static void boot_report(void) {
 
 static Engine eng;
 static Tokenizer tok;
-// The model next to it, in its GPU block: a chat model (LFM2, PMDL) or an embedding model (embedding.txt)
-static Engine eng2;
-static Tokenizer tok2;
+// The models next to it, in its GPU block: a chat model (LFM2, PMDL), an embedding model (embedding.txt) and a
+// reranker (rerank.bin: its ids and the "yes" row minus the "no" row, pc/convert_gguf.py), one of each at most
+static Engine eng2, eng_emb, eng_rr;
+static Tokenizer tok2, tok_emb, tok_rr;
+static struct { uint32_t hidden, im_start, im_end, think, think_end; float w[]; }* rr;
 static const Tokenizer* cur_tok = &tok;   // the tokenizer of the model that answers (ServerConfig.tok)
 static char main_id[64], second_id[64];   // what is loaded ("" = nothing yet)
 static uint64_t main_snap;
@@ -194,7 +196,9 @@ static int server_frame(void* user, const ServerStatus* st) {
         int n = snprintf(models, sizeof(models), "%s · %uK context", main_id, eng.ctx_limit / 1024);
         if (second_id[0])
             snprintf(models + n, sizeof(models) - n, " · %s · %uK context", second_id, eng2.ctx_limit / 1024);
-        if (cfg->embed_model[0]) snprintf(models + n, sizeof(models) - n, " · embeddings: %s", cfg->embed_model);
+        if (cfg->embed_model[0])
+            n += snprintf(models + n, sizeof(models) - n, " · embeddings: %s", cfg->embed_model);
+        if (cfg->rerank_model[0]) snprintf(models + n, sizeof(models) - n, " · rerank: %s", cfg->rerank_model);
         draw_server(st->ip, st->port, st->busy, st->busy ? st->served + 1 : st->served, models);
         present();
     } else if (!st->busy) {
@@ -246,52 +250,125 @@ static int default_line(int k, char* id, int size, uint32_t* ctx) {
     return len;
 }
 
-// The second model (default.txt's line 2) into eng2, in the main engine's block (before engine_ctx takes the rest)
+// default.txt's lines 2 and 3, each into its engine in the main engine's block (before engine_ctx takes the rest)
 static int embed_text(ServerConfig* cfg, const char* text, float* out, int* tokens);
+static int rerank_pair(ServerConfig* cfg, const char* query, const char* doc, float* score, int* tokens);
 
-static void load_beside(ServerConfig* cfg) {
-    static uint8_t* tdata;
-    second_id[0] = cfg->embed_model[0] = 0;
+static void load_one(ServerConfig* cfg, int line) {
+    static uint8_t* tdata[3];
     char id[64], dir[160], p[192];
-    if (!default_line(1, id, sizeof(id), NULL)) return;
+    if (!default_line(line, id, sizeof(id), NULL)) return;
     snprintf(dir, sizeof(dir), MODELS_DIR "/%s", id);
     snprintf(p, sizeof(p), "%s/embedding.txt", dir);
-    int f = open(p, O_RDONLY), embedder = f >= 0;
+    int f = open(p, O_RDONLY), kind = f >= 0;   // 0 chat, 1 embedder, 2 reranker
     if (f >= 0) close(f);
-    uint64_t need = engine_need(dir), base = need ? engine_alloc(&eng, need) : 0;
-    if (load_tokenizer(&tok2, &tdata, dir) || !base ||
-        engine_init_at(&eng2, base, need, dir, dir, loading, (void*)tr(S_LOADING_MODEL))) {
-        say("model %s: %s", id, !need ? "not a PMDL / PML2 model" : !base ? "no memory" : eng2.error);
+    size_t rn;
+    snprintf(p, sizeof(p), "%s/rerank.bin", dir);
+    uint8_t* rd = read_all(p, &rn);
+    if (rd) kind = 2;
+    if (rd && (rn < 24 || memcmp(rd, "PRRK", 4) || rn != 24 + 4 * (size_t)((uint32_t*)rd)[1])) {
+        say("model %s: rerank.bin is not a PRRK file", id);
+        free(rd);
         return;
     }
-    if (embedder) {
+    const char* used[3] = {second_id, cfg->embed_model, cfg->rerank_model};
+    if (used[kind][0]) {
+        say("model %s: there is one of its kind already (%s)", id, used[kind]);
+        free(rd);
+        return;
+    }
+    Engine* e = kind == 2 ? &eng_rr : kind ? &eng_emb : &eng2;
+    Tokenizer* t = kind == 2 ? &tok_rr : kind ? &tok_emb : &tok2;
+    uint64_t need = engine_need(dir), base = need ? engine_alloc(&eng, need) : 0;
+    if (load_tokenizer(t, &tdata[kind], dir) || !base ||
+        engine_init_at(e, base, need, dir, dir, loading, (void*)tr(S_LOADING_MODEL))) {
+        say("model %s: %s", id, !need ? "not a PMDL / PML2 model" : !base ? "no memory" : e->error);
+        free(rd);
+        return;
+    }
+    if (kind == 2) {
+        memmove(rd, rd + 4, rn - 4), rr = (void*)rd;
+        snprintf(cfg->rerank_model, sizeof(cfg->rerank_model), "%s", id);
+        cfg->rerank = rerank_pair;
+    } else if (kind) {
         snprintf(cfg->embed_model, sizeof(cfg->embed_model), "%s", id);
-        cfg->embed_dim = (int)eng2.hidden, cfg->embed = embed_text;
+        cfg->embed_dim = (int)e->hidden, cfg->embed = embed_text;
     } else {
         snprintf(second_id, sizeof(second_id), "%s", id);
     }
-    say("%s model %s: %u MiB, %s %u, context %u", embedder ? "embedding" : "chat", id, (unsigned)(need >> 20),
-        embedder ? "dimension" : "hidden", eng2.hidden, eng2.max_seq);
+    static const char* name[3] = {"chat", "embedding", "rerank"};
+    say("%s model %s: %u MiB, hidden %u, context %u", name[kind], id, (unsigned)(need >> 20), e->hidden, e->max_seq);
+}
+
+static void load_beside(ServerConfig* cfg) {
+    second_id[0] = cfg->embed_model[0] = cfg->rerank_model[0] = 0;
+    free(rr);
+    rr = NULL;
+    load_one(cfg, 1);
+    load_one(cfg, 2);
 }
 
 static int embed_text(ServerConfig* cfg, const char* text, float* out, int* tokens) {
     (void)cfg;
-    int max = (int)eng2.max_seq;
+    int max = (int)eng_emb.max_seq;
     uint32_t* ids = malloc(max * sizeof(uint32_t));
     if (!ids) return -1;
-    int n = tok_encode(&tok2, text ? text : "", ids, max - 1);
+    int n = tok_encode(&tok_emb, text ? text : "", ids, max - 1);
     if (n < 0) n = 0;
-    ids[n++] = eng2.eos2;   // (Qwen3-Embedding: the text, then <|endoftext|>, whose state is the embedding)
+    ids[n++] = eng_emb.eos2;   // (Qwen3-Embedding: the text, then <|endoftext|>, whose state is the embedding)
     uint32_t next;
-    engine_reset(&eng2);
-    int r = engine_run(&eng2, ids, n, 0, 0.0f, 0, &next);
+    engine_reset(&eng_emb);
+    int r = engine_run(&eng_emb, ids, n, 0, 0.0f, 0, &next);
     free(ids);
-    if (r) return say("embedding: %s", eng2.error), -1;
-    const volatile float* x = (const volatile float*)(uintptr_t)eng2.xn;   // the final norm at the last token
+    if (r) return say("embedding: %s", eng_emb.error), -1;
+    const volatile float* x = (const volatile float*)(uintptr_t)eng_emb.xn;   // the final norm at the last token
     double s = 0;
-    for (uint32_t k = 0; k < eng2.hidden; k++) out[k] = x[k], s += (double)out[k] * out[k];
+    for (uint32_t k = 0; k < eng_emb.hidden; k++) out[k] = x[k], s += (double)out[k] * out[k];
     float f = s > 0 ? (float)(1.0 / sqrt(s)) : 0.0f;
-    for (uint32_t k = 0; k < eng2.hidden; k++) out[k] *= f;
+    for (uint32_t k = 0; k < eng_emb.hidden; k++) out[k] *= f;
+    *tokens = n;
+    return 0;
+}
+
+// Qwen3-Reranker on (query, doc): its prompt (the GGUF's tokenizer.chat_template.rerank, as llama.cpp fills it), then
+// sigmoid((yes - no) . the final norm at the last token) = P("yes"). A document too long loses its end.
+static int rerank_pair(ServerConfig* cfg, const char* query, const char* doc, float* score, int* tokens) {
+    (void)cfg;
+    static const char sys[] = "system\nJudge whether the Document meets the requirements based on the Query and the "
+                              "Instruct provided. Note that the answer can only be \"yes\" or \"no\".";
+    static const char user[] = "user\n<Instruct>: Given a web search query, retrieve relevant passages that answer the "
+                               "query\n<Query>: %s\n<Document>: %s";
+    int max = (int)eng_rr.max_seq, tail = 12;   // (tail: room for what follows the user turn)
+    size_t len = sizeof(user) + strlen(query) + strlen(doc);
+    uint32_t* ids = malloc(max * sizeof(uint32_t));
+    char* u = malloc(len);
+    if (!ids || !u) return free(ids), free(u), -1;
+    snprintf(u, len, user, query, doc);
+    int n = 0;
+    ids[n++] = rr->im_start;
+    n += tok_encode(&tok_rr, sys, ids + n, max - n);
+    ids[n++] = rr->im_end;
+    n += tok_encode(&tok_rr, "\n", ids + n, max - n);
+    ids[n++] = rr->im_start;
+    n += tok_encode(&tok_rr, u, ids + n, max - tail - n);
+    free(u);
+    ids[n++] = rr->im_end;
+    n += tok_encode(&tok_rr, "\n", ids + n, max - n);
+    ids[n++] = rr->im_start;
+    n += tok_encode(&tok_rr, "assistant\n", ids + n, max - n);
+    ids[n++] = rr->think;
+    n += tok_encode(&tok_rr, "\n\n", ids + n, max - n);
+    ids[n++] = rr->think_end;
+    n += tok_encode(&tok_rr, "\n\n", ids + n, max - n);
+    uint32_t next;
+    engine_reset(&eng_rr);
+    int r = engine_run(&eng_rr, ids, n, 0, 0.0f, 0, &next);
+    free(ids);
+    if (r) return say("rerank: %s", eng_rr.error), -1;
+    const volatile float* x = (const volatile float*)(uintptr_t)eng_rr.xn;   // the final norm at the last token
+    double s = 0;
+    for (uint32_t k = 0; k < rr->hidden; k++) s += (double)rr->w[k] * x[k];
+    *score = (float)(1.0 / (1.0 + exp(-s)));
     *tokens = n;
     return 0;
 }

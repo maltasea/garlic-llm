@@ -42,6 +42,10 @@ typedef struct ServerConfig {
     char embed_model[64];
     int embed_dim;
     int (*embed)(struct ServerConfig* cfg, const char* text, float* out, int* tokens);
+    // the reranker next to it (/v1/rerank), "" = none: rerank writes how well document answers query (0..1) and its
+    // token count; 0 = done
+    char rerank_model[64];
+    int (*rerank)(struct ServerConfig* cfg, const char* query, const char* document, float* score, int* tokens);
 } ServerConfig;
 
 // Listens on 0.0.0.0:SERVER_PORT until frame asks to leave (0), or -1 when it cannot listen (cfg->eng->error).
