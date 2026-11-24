@@ -662,12 +662,13 @@ static int switch_model(ServerConfig* cfg, int fd, const char* want) {
     }
     say("server: %s instead of %s", want, cfg->model);
     cached = snap_n = 0;
-    uint32_t* nc = NULL;
-    if (cfg->load(cfg, want) || !(nc = realloc(cache, (cfg->eng->ctx_limit + 32) * sizeof(uint32_t)))) {
+    int failed = cfg->load(cfg, want);   // (failed: the model before it answers again, or the built-in one)
+    uint32_t* nc = realloc(cache, (cfg->eng->ctx_limit + 32) * sizeof(uint32_t));
+    if (nc) cache = nc;
+    if (failed || !nc) {
         reply_error(fd, 500, "server_error", cfg->eng->error[0] ? cfg->eng->error : "the model did not load");
         return -1;
     }
-    cache = nc;
     say("server: %s answers, context %u", cfg->model, cfg->eng->ctx_limit);
     return 0;
 }
@@ -739,6 +740,13 @@ static void completions(ServerConfig* cfg, ServerStatus* st, int fd, const char*
             }
             chunk(&o, "{}", 2, finish, n);
             if (!o.gone) net_send(fd, "data: [DONE]\n\n", 14);
+        } else if (!o.gone) {   // (the headers are out: the error as an event, not a stream that just ends)
+            Buf b = {0};
+            buf_puts(&b, "data: {\"error\":{\"message\":");
+            json_str(&b, e->error, strlen(e->error));
+            buf_puts(&b, ",\"type\":\"server_error\"}}\n\n");
+            if (b.p) net_send(fd, b.p, b.n);
+            free(b.p);
         }
     } else if (failed) {
         reply_error(fd, 500, "server_error", e->error);
