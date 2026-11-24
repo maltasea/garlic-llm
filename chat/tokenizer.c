@@ -216,6 +216,8 @@ int tok_encode(const Tokenizer* t, const char* utf8, uint32_t* out, int max) {
     int n = (int)strlen(utf8), i = 0, count = 0;
     while (i < n && count < max) {
         int l = pretoken(s, n, i, t->num_run);
+        if (l > 512)   // (bpe's buffer: a longer piece goes in parts, cut between two characters)
+            for (l = 512; l > 509 && (s[i + l] & 0xC0) == 0x80; l--) {}
         count += bpe(t, s + i, l, out + count, max - count);
         i += l;
     }
