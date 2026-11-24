@@ -45,7 +45,7 @@ void say(const char* fmt, ...) {   // a line in the log, with the seconds since 
     int n = vsnprintf(buf + h, sizeof(buf) - h - 2, fmt, ap);
     va_end(ap);
     if (n < 0) return;
-    if (n > (int)sizeof(buf) - h - 2) n = sizeof(buf) - h - 2;
+    if (n > (int)sizeof(buf) - h - 3) n = sizeof(buf) - h - 3;   // (a line cut short: what vsnprintf wrote)
     buf[h + n] = '\n';
     buf[h + n + 1] = 0;
     sceKernelDebugOutText(0, buf);
@@ -192,10 +192,10 @@ static int server_frame(void* user, const ServerStatus* st) {
     if (now_shown != shown || strcmp(ip, st->ip)) {
         shown = now_shown;
         memcpy(ip, st->ip, sizeof(ip));
-        char models[200];   // what is loaded: the models and their contexts
+        char models[400];   // what is loaded: the models and their contexts (four ids of up to 63 bytes fit)
         int n = snprintf(models, sizeof(models), "%s · %uK context", main_id, eng.ctx_limit / 1024);
         if (second_id[0])
-            snprintf(models + n, sizeof(models) - n, " · %s · %uK context", second_id, eng2.ctx_limit / 1024);
+            n += snprintf(models + n, sizeof(models) - n, " · %s · %uK context", second_id, eng2.ctx_limit / 1024);
         if (cfg->embed_model[0])
             n += snprintf(models + n, sizeof(models) - n, " · embeddings: %s", cfg->embed_model);
         if (cfg->rerank_model[0]) snprintf(models + n, sizeof(models) - n, " · rerank: %s", cfg->rerank_model);
