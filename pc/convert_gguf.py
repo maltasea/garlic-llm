@@ -14,8 +14,8 @@ A chat model's matrices: Q8_0 is unpacked exactly (int8 * fp16 scale), then quan
 per block (pc/q4.py quantize_q4_mse). The embedder's: Q8_0 copied (int8 rows, then the fp16 scales), anything else
 quantized to Q8_0 as llama.cpp does (d = max |w| / 127).
 
-  .venv/bin/python pc/convert_gguf.py ~/models/Qwen3-Embedding-0.6B-Q8_0.gguf [--id qwen3-embedding-0.6b]
-  .venv/bin/python pc/convert_gguf.py ~/models/qwen3-reranker-0.6b-q8_0.gguf     [--id qwen3-reranker-0.6b]
+  .venv/bin/python pc/convert_gguf.py ~/models/Qwen3-Embedding-0.6B-Q8_0.gguf [--id=qwen3-embedding-0.6b]
+  .venv/bin/python pc/convert_gguf.py ~/models/qwen3-reranker-0.6b-q8_0.gguf     [--id=qwen3-reranker-0.6b]
   .venv/bin/python pc/convert_gguf.py ~/models/LFM2.5-2.6B-QAD-Q4_0.gguf [--id=lfm2.5-2.6b] [--ctx=2048]
   .venv/bin/python pc/convert_gguf.py ~/models/Qwen3-4B-Instruct-2507-Q4_K_M.gguf --id=qwen3-4b-2507 [--ctx=4096]
       -> models/ps4/<id>/

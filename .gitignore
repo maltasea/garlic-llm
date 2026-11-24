@@ -5,7 +5,7 @@ __pycache__/
 shaders/*.o
 
 # tools and data that are downloaded, not part of the repository
-toolchain/
+toolchain
 models/
 third_party/
 pc/fonts_libres/

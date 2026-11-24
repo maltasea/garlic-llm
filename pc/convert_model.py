@@ -5,7 +5,7 @@
   mtp.bin/.idx the MTP head when the checkpoint has one (as convert_9b_q4s.py --mtp)
 All q4 (pc/q4.py), no q3. Needs numpy only; reads the safetensors files with numpy.memmap.
 
-  .venv/bin/python pc/convert_model.py models/Qwen3.5-2B [--id qwen3.5-2b]    -> models/ps4/<id>/
+  .venv/bin/python pc/convert_model.py models/Qwen3.5-2B [--id=qwen3.5-2b]    -> models/ps4/<id>/
   .venv/bin/python pc/convert_model.py ~/models/Qwen3.5-4B-Q5_K_M.gguf --id=qwen3.5-4b [--mtp=models/Qwen3.5-4B-mtp]
       (a GGUF: GGUFCheckpoint; its MTP head from pc/fetch_mtp.py)
 """
