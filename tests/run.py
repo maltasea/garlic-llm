@@ -300,16 +300,20 @@ def requests(ref, name, **env):
     out = s.raw(post + f"content-length: {len(body)}\r\n\r\n".encode() + body, pieces=7)
     ok("a request in small pieces", out.startswith(b"HTTP/1.1 200") and b"fake engine" in out, out[:80])
 
-    # the cache: the conversation goes on (only the new turn is fed), or goes on after another reply (the state at
-    # the end of the last prompt is put back, the rest fed)
+    # the cache: the conversation goes on (only the new turn is fed); the same prompt again, or another reply after
+    # it (the state before the last prompt's last token is put back, the rest fed)
     code, j1 = s.chat(M1)
     more = M1 + [{"role": "assistant", "content": REPLY}, {"role": "user", "content": "And again?"}]
     code, j2 = s.chat(more)
     n1, n2 = j1["usage"]["prompt_tokens"], j2["usage"]["prompt_tokens"]
     ok("the conversation goes on: only the new turn is fed", s.fed() == n2 - n1 - reply_tokens, (s.fed(), n1, n2))
     s.chat(M1)
+    code, j = s.chat(M1)
+    ok("the same prompt again: its last token is fed", s.fed() == 1 and j["choices"][0]["message"]["content"] == REPLY,
+       (s.fed(), j))
     code, j3 = s.chat(M1 + [{"role": "assistant", "content": "Something else."}, {"role": "user", "content": "And again?"}])
-    ok("another reply: fed from the end of the last prompt", s.fed() == j3["usage"]["prompt_tokens"] - n1, (s.fed(), n1, j3))
+    ok("another reply: fed from the last prompt's last token", s.fed() == j3["usage"]["prompt_tokens"] - n1 + 1,
+       (s.fed(), n1, j3))
     ok("still answering", j3["choices"][0]["message"]["content"] == REPLY, j3)
     s.stop(name)
     return n

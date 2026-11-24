@@ -489,7 +489,8 @@ static int leaving;   // frame asked to leave while a request ran: the reply end
 // sampled but never fed). A prompt that starts with exactly these is fed from where they end (server_run owns it).
 static uint32_t* cache;
 static int cached;
-static int snap_n;    // the model's state at position snap_n (the end of the last prompt) is in cfg->snap; 0 = none
+static int snap_n;    // the model's state at position snap_n (before the last prompt's last token) is in cfg->snap;
+                      // 0 = none
 
 // The prompt as the chat renders it: every message, then a new assistant turn; returns its length.
 static int render(ServerConfig* cfg, const Request* r, uint32_t* ids, int max) {
@@ -578,8 +579,8 @@ static int generate(ServerConfig* cfg, ServerStatus* st, const uint32_t* ids, in
                     uint32_t seed, Out* o, const char** finish) {
     Engine* e = cfg->eng;
     uint32_t next;
-    // The whole cache, or the last prompt (its state saved) when the new one goes another way after it (a client
-    // that sends the reply back in other tokens, or changes it)
+    // The whole cache, or the last prompt (its state saved before its last token) when the new one goes another way
+    // after it (a client that sends the reply back in other tokens, or changes it) or is the same again
     int same = 0;
     while (same < cached && same < n && ids[same] == cache[same]) same++;
     int from = same == cached && cached < n ? cached : 0;
@@ -588,11 +589,15 @@ static int generate(ServerConfig* cfg, ServerStatus* st, const uint32_t* ids, in
     say("server: prompt %d tokens, the first %d as before: feeding %d", n, same, n - from);
     cached = snap_n = 0;   // (valid again once the prompt is in)
     double t0 = now_s();
+    if (cfg->snap) {   // all but the last token, the state saved, then the last one (drawing after it needs it fed)
+        if (from < n - 1 && engine_run(e, ids + from, n - 1 - from, from, temperature, seed, &next)) return -1;
+        from = n - 1;
+        if (!engine_state_copy(e, cfg->snap, 1)) snap_n = from;
+    }
     if (engine_run(e, ids + from, n - from, from, temperature, seed++, &next)) return -1;
     say("server: prompt in %.2f s", now_s() - t0);
     memcpy(cache, ids, n * sizeof(uint32_t));
     cached = n;
-    if (cfg->snap && !engine_state_copy(e, cfg->snap, 1)) snap_n = n;
     int pos = n;
     for (;;) {
         if (next == cfg->im_end || next == e->eos2) {

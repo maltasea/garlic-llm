@@ -35,8 +35,8 @@ typedef struct ServerConfig {
     int (*encode)(uint32_t* ids, int n, int max, const char* text);  // appends text's tokens, returns the new count
     int (*frame)(void* user, const ServerStatus* st);                // returns 1 to leave server mode
     void* user;
-    uint64_t snap;                      // GPU memory for engine_state_copy, 0 = none: the state at the end of the
-                                        // last prompt, for a next prompt that only shares that much with the cache
+    uint64_t snap;                      // GPU memory for engine_state_copy, 0 = none: the state before the last
+                                        // prompt's last token, for a next prompt that shares that much with the cache
     char model[64];                     // the loaded model's id: MODEL_ID or a folder's name
     int (*load)(struct ServerConfig* cfg, const char* id);   // another model (sets eng, snap, model); 0 = done
     // the embedding model next to it (/v1/embeddings), "" = none: embed writes the L2-normalised vector of text
