@@ -11,7 +11,9 @@
 #else
 #define MODEL_ID "qwen3.5-9b"
 #endif
+#ifndef MODELS_DIR                      // (tests/run.py builds the server with a folder of its own)
 #define MODELS_DIR "/data/models"       // more models: a folder each (model.idx, weights, mtp.idx, tokenizer.bin)
+#endif
 #define SERVER_PORT 8080
 #define SERVER_MAX_BODY (2u << 20)      // the longest accepted request body; longer is 400
 

@@ -139,6 +139,7 @@ The scripts that made them from the original checkpoints are in `pc/`, and each 
 | `shaders/` | The GPU kernels |
 | `pc/` | Converters for the models, reference implementations in NumPy, and the scripts that build the app's data files |
 | `build_chat.py` | Builds the PKG |
+| `tests/` | Tests that run without the console (`python3 tests/run.py`): the tokenizer, and the API server with a fake engine |
 
 ## Troubleshooting
 
