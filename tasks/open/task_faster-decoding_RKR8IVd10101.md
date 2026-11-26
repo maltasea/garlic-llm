@@ -17,6 +17,10 @@ Tried, no gain: K=3, theta 0.3 / 0.7 / 0.9, sleeping 100 or 1000 µs between GPU
 
 ## Plan
 1. **Kernels for 36 CUs.** A verify pass moves ~98 GB/s of the ~218 the Pro has: the product kernels are the limit.
+   Measured 2026-11-26 (swar tune lines, 4B shapes, n=1): a plain flat read of the same weights reaches ~142 GB/s
+   (18432x2560 0.166 ms, 2560x9216 0.083, 10240x2560 0.092); the SWAR kernels move 130–139 GB/s (weights + scales),
+   so they are at 92–97 % of that. Prefetching the next block (two register sets) gave nothing. The gap to 98 GB/s per
+   pass is outside the products (other kernels, gaps between dispatches); ~218 is not reachable with this read.
 
 ## Gate
 `/usr/bin/python3` speed script (streamed, 400 tokens, T=0 and T=0.7, three runs after a warm-up) beats the numbers
