@@ -1,7 +1,7 @@
 # Task: Host tools on the Mac
 
   id: n5UKGQTs0101  
-  status: open  
+  status: done  
 
 ## Goal
 `python3 build_chat.py` run from a Mac (or Linux) checkout with a `toolchain/` (or `GARLIC_TOOLCHAIN`) in place builds exactly as it does on Windows today: it resolves `zig`, `dotnet`, and the OpenOrbis `bin/<os>` tools for the host, runs PkgTool through dotnet, and stops before touching `build/` with one clear message naming each missing tool and its expected path. `LIBS` gains `-lSceNet` and `-lSceNetCtl`.

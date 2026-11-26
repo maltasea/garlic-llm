@@ -1,7 +1,7 @@
 # Task: Model handling
 
   id: Mh7qT2xa0101  
-  status: open  
+  status: done  
 
 ## Goal
 Models are folders on the PS4 that Ben converts on the Mac and uploads; the server lists them and loads the one a
