@@ -465,7 +465,8 @@ void mm_q8_rows(global const uchar* restrict w, global const ushort* restrict sc
 }
 
 // mm_q8_rows' other shapes, timed against it as the q4i ones (engine.c mm_tune): mm_q8_r<R> R tokens per group,
-// mm_q8_w<R> the weights unpacked a word (4 weights) at a time; the 4 waves' sums as MM_STORE.
+// mm_q8_w<R> the weights unpacked a word (4 weights) at a time, mm_q8_l<R> x through LDS (below); the 4 waves' sums as
+// MM_STORE.
 #define MM_Q8_HEAD(R)                                                                    \
     local float red[16 * 64];                                                            \
     uint l = LID & 63, nb = cols / 32, nch = (n + (R) - 1) / (R);                        \
@@ -532,3 +533,48 @@ MM_Q8_R(mm_q8_r8, 8)
 MM_Q8_R(mm_q8_r32, 32)
 MM_Q8_W(mm_q8_w16, 16)
 MM_Q8_W(mm_q8_w32, 32)
+
+// mm_q8_l<R>: x through LDS instead of scalar loads. The group takes the columns 128 at a time (wave w: block 4c + w);
+// the R x 128 inputs of chunk c are loaded by all 256 threads into one of two LDS buffers (the next chunk's while this
+// one is multiplied), so a wave reads its x as broadcast LDS reads that can run ahead of the products.
+#define MM_Q8_L(NAME, R)                                                                                          \
+    kernel __attribute__((reqd_work_group_size(256, 1, 1)))                                                      \
+    void NAME(global const uchar* restrict w, global const ushort* restrict sc, global const float* restrict X,   \
+              global float* restrict Y, uint cols, uint rows, uint n, uint accumulate) {                         \
+        local float xs[2][(R) * 128];                                                                             \
+        MM_Q8_HEAD(R)                                                                                             \
+        uint t = LID, nc = (nb + 3) / 4, f0 = t * ((R) / 2), xv = f0 / 128, xc = f0 % 128;                        \
+        global const float* xr = x0 + (ulong)xv * cols + xc;                                                      \
+        float nx[(R) / 2];                                                                                        \
+        _Pragma("unroll") for (uint k = 0; k < (R) / 2; k++) nx[k] = xv < nv && xc + k < cols ? xr[k] : 0.0f;     \
+        for (uint c = 0; c < nc; c++) {                                                                           \
+            local float* xb = xs[c & 1];                                                                          \
+            _Pragma("unroll") for (uint k = 0; k < (R) / 2; k++) xb[f0 + k] = nx[k];                              \
+            BARRIER();                                                                                            \
+            if (c + 1 < nc)                                                                                       \
+                _Pragma("unroll") for (uint k = 0; k < (R) / 2; k++) {                                           \
+                    uint col = (c + 1) * 128 + xc + k;                                                            \
+                    nx[k] = xv < nv && col < cols ? xr[(c + 1) * 128 + k] : 0.0f;                                 \
+                }                                                                                                 \
+            uint b = 4 * c + wv;                                                                                  \
+            if (b < nb) {                                                                                         \
+                uint4v qa = wp[2 * b], qb = wp[2 * b + 1];                                                        \
+                float d = h2f(sp[b]);                                                                             \
+                uint ws[8] = {qa.x, qa.y, qa.z, qa.w, qb.x, qb.y, qb.z, qb.w};                                    \
+                float wf[32];                                                                                     \
+                _Pragma("unroll") for (uint k = 0; k < 8; k++)                                                   \
+                    _Pragma("unroll") for (uint j = 0; j < 4; j++)                                               \
+                        wf[4 * k + j] = (float)((int)(ws[k] << (24 - 8 * j)) >> 24) * d;                          \
+                _Pragma("unroll") for (uint v = 0; v < (R); v++) {                                               \
+                    local const float* xq = xb + v * 128 + wv * 32;                                               \
+                    float s = 0.0f;                                                                               \
+                    _Pragma("unroll") for (uint j = 0; j < 32; j++) s += wf[j] * xq[j];                          \
+                    acc[v] += s;                                                                                  \
+                }                                                                                                 \
+            }                                                                                                     \
+        }                                                                                                         \
+        BARRIER();                                                                                                \
+        MM_STORE(R)                                                                                               \
+    }
+
+MM_Q8_L(mm_q8_l8, 8)

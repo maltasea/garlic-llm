@@ -1354,11 +1354,11 @@ int engine_run(Engine* e, const uint32_t* tokens, int n, int pos0, float tempera
 // tokens (3 runs each, the input a fixed pattern) and keep the fastest whose result matches mm_q*i_rows (sampled,
 // relative difference under 1e-4). ~1 s at start-up; one log line per shape.
 static void mm_tune(Engine* e) {
-    static const char* names[3][5] = {{"mm_q4i_rows", "mm_q4i_r8", "mm_q4i_r32", "mm_q4i_w16", "mm_q4i_w32"},
+    static const char* names[3][6] = {{"mm_q4i_rows", "mm_q4i_r8", "mm_q4i_r32", "mm_q4i_w16", "mm_q4i_w32"},
                                       {"mm_q3i_rows", "mm_q3i_r8", "mm_q3i_r32", "mm_q3i_w16", "mm_q3i_w32"},
-                                      {"mm_q8_rows", "mm_q8_r8", "mm_q8_r32", "mm_q8_w16", "mm_q8_w32"}};
+                                      {"mm_q8_rows", "mm_q8_r8", "mm_q8_r32", "mm_q8_w16", "mm_q8_w32", "mm_q8_l8"}};
     static const char* label[3] = {"q4i", "q3i", "q8"};
-    static const uint32_t rr[5] = {16, 8, 32, 16, 32};
+    static const uint32_t rr[6] = {16, 8, 32, 16, 32, 8};
     e->pf_nmm = 0;
     if (!e->pf) return;
     for (uint32_t i = 0; i < e->n_layers && e->pf_nmm < 8; i++) {
@@ -1387,9 +1387,9 @@ static void mm_tune(Engine* e) {
                 double best = 1e9;
                 e->pf_mm[ent].k[s] = kind == 2 ? e->k_mm8r : kind ? e->k_mm3r : e->k_mm4r, e->pf_mm[ent].r[s] = 16;
                 o += snprintf(line + o, sizeof(line) - o, " n=%u", n);
-                for (int v = 0; v < 5; v++) {
+                for (int v = 0; v < 6; v++) {
                     const GpuKernel* k = NULL;
-                    for (int q = 0; q < e->nk; q++)
+                    for (int q = 0; names[kind][v] && q < e->nk; q++)
                         if (!strcmp(e->k[q].name, names[kind][v])) k = &e->k[q];
                     if (!k) continue;
                     begin(e);
