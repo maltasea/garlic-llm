@@ -27,6 +27,9 @@ Tried, no gain: K=3, theta 0.3 / 0.7 / 0.9, sleeping 100 or 1000 µs between GPU
    vocabulary); delta_rows_v 2.2 (32 groups); rmsnorm 0.8 + quant_x8 1.1 (130 dispatches); the rest ~1.6 ms in ~300
    small dispatches (~2.5 µs each at least). Candidates: spec_accept over many groups (~2 ms), the 2560-row and
    lm_head products to ~140 GB/s (~2 ms), rmsnorm and quant_x8 in one kernel (~1 ms).
+   Done 2026-11-27: spec_accept over 64 groups (accept_max / _sum / _draw, then one thread decides): 2.4-2.8 ms ->
+   0.08-0.21 ms; same decisions as the old kernel in 776 passes (T=0 and 0.7, both run side by side). qwen3.5-4b T=0:
+   GPU 27.8 -> 25.7 ms per cycle, ~61 -> 69.5 tokens/s streamed (Garlic LLM 1.22).
 
 ## Gate
 `/usr/bin/python3` speed script (streamed, 400 tokens, T=0 and T=0.7, three runs after a warm-up) beats the numbers

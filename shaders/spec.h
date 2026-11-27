@@ -337,41 +337,174 @@ void draft_sample(global const float* restrict q, uint n, float inv_temp, uint s
 // the draft's logits Q [K][ldq] (only its first nq rows are drawn from). d_i is kept with probability
 // min(1, p_i(d)/q_i(d)); at the first refusal the token is drawn from max(0, p_i - q_i) (normalised), and if all
 // are kept, from p_{K+1}. A kept stop row (end of turn, </think>) ends the run there: it becomes the next token.
-// Writes st[ST_J] = drafts kept, st[ST_NEXT] = the next token's row, st[ST_COMMIT] = j + 1. One group of 256.
+// Four kernels, the first three over ACC_G groups (each a slice of the columns), their partial results in pa:
+//   accept_max  per row (L 0..K, Q 0..K-1): the top and its first index;
+//   accept_sum  per row: Z (as row_stats; sampling only);
+//   accept_draw per candidate i <= K: the Gumbel-max draw from max(0, p_i - q_i) (i < K, used if d_i is refused)
+//               and from p_{K+1} (i = K) (sampling only; greedy takes the first top);
+//   spec_accept the decisions, one thread: st[ST_J] = drafts kept, st[ST_NEXT] = the next token's row,
+//               st[ST_COMMIT] = j + 1, st[ST_REJ].
+// The draws use the same random numbers per column as one group over all of it, and the same first-index ties.
+#define ACC_G 64                    // (= SPEC_ACC_G in chat/engine_spec.inc)
+#define ACC_Q 4                     // slot of Q row 0 (L rows 0..3 first: K <= 3)
+#define ACC_MX 0                    // pa: [slot][ACC_G] top
+#define ACC_AM (7 * ACC_G)          //     [slot][ACC_G] its first index
+#define ACC_Z (14 * ACC_G)          //     [slot][ACC_G] Z
+#define ACC_DV (21 * ACC_G)         //     [i][ACC_G] the draw's value
+#define ACC_DI (25 * ACC_G)         //     [i][ACC_G] its index
+
+// as draw, also giving the value
+static uint draw_v(local float* bv, local uint* bi, float best, uint idx, float* v) {
+    uint t = LID;
+    bv[t] = best;
+    bi[t] = idx;
+    BARRIER();
+    for (uint s = 128; s > 0; s >>= 1) {
+        if (t < s && (bv[t + s] > bv[t] || (bv[t + s] == bv[t] && bi[t + s] < bi[t]))) {
+            bv[t] = bv[t + s];
+            bi[t] = bi[t + s];
+        }
+        BARRIER();
+    }
+    uint r = bi[0];
+    *v = bv[0];
+    BARRIER();
+    return r;
+}
+
+// slot s of 2K + 1: its row and length; this group's slice [*a, *b)
+static global const float* acc_row(uint s, uint K, global const float* L, uint ldl, uint nv, global const float* Q,
+                                   uint ldq, uint nq, uint* slot, uint* a, uint* b) {
+    uint q = s > K, n = q ? nq : nv, cs = (n + ACC_G - 1) / ACC_G;
+    *slot = q ? ACC_Q + s - K - 1 : s;
+    *a = GID * cs;
+    *b = *a + cs < n ? *a + cs : n;
+    return q ? Q + (ulong)(s - K - 1) * ldq : L + (ulong)s * ldl;
+}
+
+// the whole row's top (first index) and Z from the partials
+static float acc_top(global const uint* pa, uint slot, uint* am) {
+    float m = -3.0e38f;
+    uint i = 0;
+    for (uint g = 0; g < ACC_G; g++) {
+        float v = __builtin_astype(pa[ACC_MX + slot * ACC_G + g], float);
+        if (v > m) m = v, i = pa[ACC_AM + slot * ACC_G + g];
+    }
+    *am = i;
+    return m;
+}
+
+static float acc_z(global const uint* pa, uint slot, float inv_temp) {
+    if (inv_temp <= 0.0f) return 1.0f;
+    float z = 0.0f;
+    for (uint g = 0; g < ACC_G; g++) z += __builtin_astype(pa[ACC_Z + slot * ACC_G + g], float);
+    return z;
+}
+
+// the draw of candidate i from the partials (the largest value, the first index)
+static uint acc_pick(global const uint* pa, uint i) {
+    float m = -3.0e38f;
+    uint r = 0;
+    for (uint g = 0; g < ACC_G; g++) {
+        float v = __builtin_astype(pa[ACC_DV + i * ACC_G + g], float);
+        if (v > m) m = v, r = pa[ACC_DI + i * ACC_G + g];
+    }
+    return r;
+}
+
 kernel __attribute__((reqd_work_group_size(256, 1, 1)))
-void spec_accept(global const float* restrict L, uint ldl, uint nv, global const float* restrict Q, uint ldq, uint nq,
-                 float inv_temp, uint seed, float min_gap, global uint* st) {
-    local float red[256];
+void accept_max(global const float* restrict L, uint ldl, uint nv, global const float* restrict Q, uint ldq, uint nq,
+                global const uint* st, global uint* pa) {
     local float bv[256];
     local uint bi[256];
-    local float pq[2];
-    uint t = LID, K = st[ST_K], j = 0, next = NO_TOKEN, rej = K + 1;
+    uint K = st[ST_K];
+    for (uint s = 0; s < 2 * K + 1; s++) {
+        uint slot, a, b;
+        global const float* l = acc_row(s, K, L, ldl, nv, Q, ldq, nq, &slot, &a, &b);
+        float best = -3.0e38f, m;
+        uint idx = 0;
+        for (uint r = a + LID; r < b; r += 256)
+            if (l[r] > best) best = l[r], idx = r;
+        uint i = draw_v(bv, bi, best, idx, &m);
+        if (LID == 0) pa[ACC_MX + slot * ACC_G + GID] = __builtin_astype(m, uint), pa[ACC_AM + slot * ACC_G + GID] = i;
+    }
+}
+
+kernel __attribute__((reqd_work_group_size(256, 1, 1)))
+void accept_sum(global const float* restrict L, uint ldl, uint nv, global const float* restrict Q, uint ldq, uint nq,
+                float inv_temp, float min_gap, global const uint* st, global uint* pa) {
+    local float red[256];
+    if (inv_temp <= 0.0f) return;
+    uint K = st[ST_K];
+    for (uint s = 0; s < 2 * K + 1; s++) {
+        uint slot, a, b, am;
+        global const float* l = acc_row(s, K, L, ldl, nv, Q, ldq, nq, &slot, &a, &b);
+        float m = acc_top(pa, slot, &am), z = 0.0f;
+        for (uint r = a + LID; r < b; r += 256) {
+            float v = l[r];
+            if (v >= m - min_gap) z += exp_((v - m) * inv_temp);
+        }
+        z = group_sum(red, z);
+        if (LID == 0) pa[ACC_Z + slot * ACC_G + GID] = __builtin_astype(z, uint);
+    }
+}
+
+kernel __attribute__((reqd_work_group_size(256, 1, 1)))
+void accept_draw(global const float* restrict L, uint ldl, uint nv, global const float* restrict Q, uint ldq, uint nq,
+                 float inv_temp, uint seed, float min_gap, global const uint* st, global uint* pa) {
+    local float bv[256];
+    local uint bi[256];
+    if (inv_temp <= 0.0f) return;
+    uint K = st[ST_K], am, slot, a, b;
     uint salt = hash32(seed ^ 0xACCE97EDu);
     const float LN2 = 0.69314718f;
-    for (uint i = 0; i < K; i++) {
-        global const float* l = L + (ulong)i * ldl;
-        global const float* qq = Q + (ulong)i * ldq;
-        float tp, zp, tq, zq;
-        row_stats(red, l, nv, inv_temp, min_gap, &tp, &zp);
-        row_stats(red, qq, nq, inv_temp, min_gap, &tq, &zq);
-        uint d = st[ST_D + i];
-        if (t == 0) {
-            pq[0] = row_p(l[d], tp, zp, inv_temp, min_gap);
-            pq[1] = row_p(qq[d], tq, zq, inv_temp, min_gap);
+    for (uint i = 0; i <= K; i++) {
+        global const float* l = acc_row(i, K, L, ldl, nv, Q, ldq, nq, &slot, &a, &b);
+        float tp = acc_top(pa, i, &am), zp = acc_z(pa, i, inv_temp), best = -3.0e38f, v;
+        uint idx = 0;
+        if (i < K) {   // refused d_i: from max(0, p - q), q = 0 past the draft's rows
+            global const float* qq = Q + (ulong)i * ldq;
+            float tq = acc_top(pa, ACC_Q + i, &am), zq = acc_z(pa, ACC_Q + i, inv_temp);
+            uint salt2 = hash32(salt ^ (0x7F4A7C15u * (i + 1)));
+            for (uint r = a + LID; r < b; r += 256) {
+                float pr = row_p(l[r], tp, zp, inv_temp, min_gap);
+                float qr = r < nq ? row_p(qq[r], tq, zq, inv_temp, min_gap) : 0.0f;
+                float wgt = pr - qr;
+                if (!(wgt > 0.0f)) continue;
+                float u = uniform01(salt2, r);
+                float w = __builtin_log2f(wgt) * LN2 - __builtin_log2f(-__builtin_log2f(u) * LN2) * LN2;
+                if (w > best) best = w, idx = r;
+            }
+        } else {   // every draft kept: from p_{K+1}
+            uint salt3 = hash32(salt ^ 0xB0E5u);
+            for (uint r = a + LID; r < b; r += 256) {
+                float w = l[r];
+                if (w < tp - min_gap) continue;
+                float u = uniform01(salt3, r);
+                w = w * inv_temp - __builtin_log2f(-__builtin_log2f(u) * LN2) * LN2;
+                if (w > best) best = w, idx = r;
+            }
         }
-        BARRIER();
-        float p = pq[0], qd = pq[1];
-        BARRIER();
+        uint r = draw_v(bv, bi, best, idx, &v);
+        if (LID == 0) pa[ACC_DV + i * ACC_G + GID] = __builtin_astype(v, uint), pa[ACC_DI + i * ACC_G + GID] = r;
+    }
+}
+
+kernel __attribute__((reqd_work_group_size(64, 1, 1)))
+void spec_accept(global const float* restrict L, uint ldl, global const float* restrict Q, uint ldq, float inv_temp,
+                 uint seed, float min_gap, global uint* st, global const uint* pa) {
+    if (LID != 0) return;
+    uint K = st[ST_K], j = 0, next = NO_TOKEN, rej = K + 1, am, aq;
+    uint salt = hash32(seed ^ 0xACCE97EDu);
+    for (uint i = 0; i < K; i++) {
+        float tp = acc_top(pa, i, &am), zp = acc_z(pa, i, inv_temp);
+        float tq = acc_top(pa, ACC_Q + i, &aq), zq = acc_z(pa, ACC_Q + i, inv_temp);
+        uint d = st[ST_D + i];
+        float p = row_p(L[(ulong)i * ldl + d], tp, zp, inv_temp, min_gap);
+        float qd = row_p(Q[(ulong)i * ldq + d], tq, zq, inv_temp, min_gap);
         int ok;
         if (inv_temp > 0.0f) ok = qd > 0.0f && uniform01(salt, i) * qd < p;   // u < p / q
-        else ok = p > 0.0f;                                                  // greedy: d is the target's argmax
-        if (inv_temp <= 0.0f && ok) {   // (ties: the target's own first argmax, as `sample` picks it)
-            float best = -3.0e38f;
-            uint idx = 0;
-            for (uint r = t; r < nv; r += 256)
-                if (l[r] > best) best = l[r], idx = r;
-            ok = draw(bv, bi, best, idx) == d;
-        }
+        else ok = p > 0.0f && am == d;   // greedy: d is the target's first argmax (as `sample` picks it)
         if (ok) {
             int stop = 0;
             for (uint s = 0; s < 4; s++) stop |= st[ST_STOPROWS + s] == d;
@@ -383,51 +516,18 @@ void spec_accept(global const float* restrict L, uint ldl, uint nv, global const
             j++;
             continue;
         }
-        // refused: draw from max(0, p - q), q = 0 past the draft's rows
-        uint salt2 = hash32(salt ^ (0x7F4A7C15u * (i + 1)));
-        float best = -3.0e38f;
-        uint idx = 0;
-        for (uint r = t; r < nv; r += 256) {
-            float pr = row_p(l[r], tp, zp, inv_temp, min_gap);
-            float qr = r < nq ? row_p(qq[r], tq, zq, inv_temp, min_gap) : 0.0f;
-            float wgt = pr - qr;
-            if (inv_temp > 0.0f) {
-                if (!(wgt > 0.0f)) continue;
-                float u = uniform01(salt2, r);
-                float v = __builtin_log2f(wgt) * LN2 - __builtin_log2f(-__builtin_log2f(u) * LN2) * LN2;
-                if (v > best) best = v, idx = r;
-            } else if (l[r] > best) {
-                best = l[r], idx = r;
-            }
-        }
-        next = draw(bv, bi, best, idx);
-        rej = i + 1;
+        rej = i + 1;   // refused: drawn from max(0, p - q) (greedy: the target's first argmax)
+        next = inv_temp > 0.0f ? acc_pick(pa, i) : am;
         break;
     }
     if (next == NO_TOKEN) {   // every draft kept: the token after them, from p_{K+1}
-        global const float* l = L + (ulong)K * ldl;
-        float tp, zp;
-        row_stats(red, l, nv, inv_temp, min_gap, &tp, &zp);
-        uint salt3 = hash32(salt ^ 0xB0E5u);
-        float best = -3.0e38f;
-        uint idx = 0;
-        for (uint r = t; r < nv; r += 256) {
-            float v = l[r];
-            if (inv_temp > 0.0f) {
-                if (v < tp - min_gap) continue;
-                float u = uniform01(salt3, r);
-                v = v * inv_temp - __builtin_log2f(-__builtin_log2f(u) * LN2) * LN2;
-            }
-            if (v > best) best = v, idx = r;
-        }
-        next = draw(bv, bi, best, idx);
+        acc_top(pa, K, &am);
+        next = inv_temp > 0.0f ? acc_pick(pa, K) : am;
     }
-    if (t == 0) {
-        st[ST_J] = j;
-        st[ST_NEXT] = next;
-        st[ST_COMMIT] = j + 1;
-        st[ST_REJ] = rej;
-    }
+    st[ST_J] = j;
+    st[ST_NEXT] = next;
+    st[ST_COMMIT] = j + 1;
+    st[ST_REJ] = rej;
 }
 
 // The Gated DeltaNet pieces of a verification: conv_silu_rows / delta_rows (prefill.h) that do not store the state

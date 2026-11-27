@@ -17,6 +17,7 @@
 // The prompt (engine_run, batched) also feeds the head with its pairs, so the draft sees the whole conversation.
 
 #define SPEC_KMAX 3
+#define SPEC_ACC_G 64                // groups of accept_max / _sum / _draw (= ACC_G in shaders/spec.h)
 #define SPEC_ROWS PF_ROWS            // rows of the MTP buffers (a prompt batch)
 #define ST_STOP 0
 #define ST_K 1
@@ -49,7 +50,8 @@ typedef struct {
     Tensor t[MT_N];
     uint64_t base, size;          // its memory
     uint64_t model, table, kc, vc, tq_split;
-    uint64_t E, Hc, X, x, xn, O, att, Q, L, raw, xs, st;
+    uint64_t E, Hc, X, x, xn, O, att, Q, L, raw, xs, st, acc;
+    const GpuKernel *k_amax, *k_asum, *k_adraw;
     const GpuKernel *k_emb, *k_draft, *k_accept, *k_convv, *k_commit, *k_deltav, *k_copyg, *k_rmsg;
     float theta;
     int kmax;
@@ -105,11 +107,12 @@ int spec_init(Engine* e, const char* dir) {
     }
     free(d);
     s->k_emb = kern_opt(e, "embed_q4row"), s->k_draft = kern_opt(e, "draft_sample");
+    s->k_amax = kern_opt(e, "accept_max"), s->k_asum = kern_opt(e, "accept_sum"), s->k_adraw = kern_opt(e, "accept_draw");
     s->k_accept = kern_opt(e, "spec_accept"), s->k_convv = kern_opt(e, "conv_silu_rows_v");
     s->k_commit = kern_opt(e, "conv_commit"), s->k_deltav = kern_opt(e, "delta_rows_v");
     s->k_copyg = kern_opt(e, "copy_f32_g"), s->k_rmsg = kern_opt(e, "rmsnorm_g");
-    if (!s->k_emb || !s->k_draft || !s->k_accept || !s->k_convv || !s->k_commit || !s->k_deltav || !s->k_copyg ||
-        !s->k_rmsg || !e->tq || !e->pf || s->nd > e->vocab || s->nd % 128)
+    if (!s->k_emb || !s->k_draft || !s->k_accept || !s->k_amax || !s->k_asum || !s->k_adraw || !s->k_convv ||
+        !s->k_commit || !s->k_deltav || !s->k_copyg || !s->k_rmsg || !e->tq || !e->pf || s->nd > e->vocab || s->nd % 128)
         return -1;
     s->theta = 0.5f;   // the defaults: theta 0.5, K 2
     s->kmax = 2;
@@ -159,6 +162,7 @@ static uint64_t spec_layout(Engine* e, uint64_t base) {
     TAKE(raw, (uint64_t)nl * (SPEC_KMAX + 1) * e->conv_n * 4);
     TAKE(xs, (uint64_t)nl * (SPEC_KMAX + 1) * ld * 4);
     TAKE(st, 256);
+    TAKE(acc, 29 * SPEC_ACC_G * 4);
 #undef TAKE
     return p - base;
 }
@@ -509,9 +513,13 @@ static int spec_verify(Engine* e, uint32_t tok, uint32_t pos, uint32_t K, float 
     uint32_t npad = e->t[e->head_idx].rows;
     swar_mm(e, e->head_idx, s->Hc + rowb, s->L, n, 0, 0);
     double min_gap = inv_temp > 0.0f ? 2.9957 / inv_temp : 0.0;
-    dispatch(e, s->k_accept,
-             args(e, "puupuufufp", s->L, npad, e->vocab, s->Q, s->nd, s->nd, (double)inv_temp, seed, min_gap, s->st), 1,
-             256);
+    dispatch(e, s->k_amax, args(e, "puupuupp", s->L, npad, e->vocab, s->Q, s->nd, s->nd, s->st, s->acc), SPEC_ACC_G, 256);
+    dispatch(e, s->k_asum, args(e, "puupuuffpp", s->L, npad, e->vocab, s->Q, s->nd, s->nd, (double)inv_temp, min_gap,
+                                s->st, s->acc), SPEC_ACC_G, 256);
+    dispatch(e, s->k_adraw, args(e, "puupuufufpp", s->L, npad, e->vocab, s->Q, s->nd, s->nd, (double)inv_temp, seed,
+                                 min_gap, s->st, s->acc), SPEC_ACC_G, 256);
+    dispatch(e, s->k_accept, args(e, "pupufufpp", s->L, npad, s->Q, s->nd, (double)inv_temp, seed, min_gap, s->st, s->acc),
+             1, 64);
     // commit: each DeltaNet state moved forward by the tokens kept
     li = 0;
     for (uint32_t i = 0; i < e->n_layers; i++) {
