@@ -400,6 +400,41 @@ static int spec_draft(Engine* e, const uint32_t* rows, uint32_t c, uint32_t i0, 
     return 0;
 }
 
+// The verify passes' time per kernel and group count (dispatch end to dispatch end), /data/garlic_prof.txt
+static struct { const GpuKernel* k; uint32_t g, n; double s; } prof_tab[96];
+static uint32_t prof_nt, prof_passes;
+static double prof_end;   // (the last dispatch to the submission's end stamp)
+
+static void prof_add(Engine* e) {
+    uint64_t t = e->stamps[0];
+    for (uint32_t i = 0; i < e->prof_n; i++) {
+        double dt = (double)(e->prof[i] - t) / 100.0e6;
+        t = e->prof[i];
+        uint32_t j = 0;
+        while (j < prof_nt && (prof_tab[j].k != e->prof_k[i] || prof_tab[j].g != e->prof_g[i])) j++;
+        if (j == prof_nt) {
+            if (prof_nt == sizeof(prof_tab) / sizeof(prof_tab[0])) continue;
+            prof_tab[prof_nt].k = e->prof_k[i], prof_tab[prof_nt].g = e->prof_g[i], prof_tab[prof_nt++].n = 0;
+            prof_tab[j].s = 0;
+        }
+        prof_tab[j].s += dt, prof_tab[j].n++;
+    }
+    prof_end += (double)(e->stamps[1] - t) / 100.0e6;
+    prof_passes++;
+}
+
+void spec_prof_log(void) {
+    if (!prof_passes) return;
+    double all = prof_end;
+    for (uint32_t j = 0; j < prof_nt; j++) all += prof_tab[j].s;
+    say("prof: %u verify passes, %.2f ms each (the end flush %.3f)", prof_passes, all * 1e3 / prof_passes,
+        prof_end * 1e3 / prof_passes);
+    for (uint32_t j = 0; j < prof_nt; j++)
+        say("prof: %-24s %6u groups %7.3f ms per pass, %5.1f dispatches, %.4f ms each", prof_tab[j].k->name, prof_tab[j].g,
+            prof_tab[j].s * 1e3 / prof_passes, (double)prof_tab[j].n / prof_passes, prof_tab[j].s * 1e3 / prof_tab[j].n);
+    prof_nt = prof_passes = 0, prof_end = 0;
+}
+
 // Submission V: the 9B over [tok, d_1..d_K] at pos..pos+K, acceptance, commit. Hc rows 1..K+1 get the final-norm
 // hidden states (Hc row 0 keeps the carry: h at pos - 1).
 static int spec_verify(Engine* e, uint32_t tok, uint32_t pos, uint32_t K, float inv_temp, uint32_t seed) {
@@ -495,6 +530,7 @@ static int spec_verify(Engine* e, uint32_t tok, uint32_t pos, uint32_t K, float 
     }
     if (submit(e)) return -1;
     s->gpu_v += e->last_gpu_seconds;
+    if (e->prof_on) prof_add(e);
     return 0;
 }
 

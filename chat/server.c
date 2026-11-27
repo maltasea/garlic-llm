@@ -640,7 +640,10 @@ static int generate(ServerConfig* cfg, ServerStatus* st, const uint32_t* ids, in
 static void tune(Engine* e) {
     static char last[64];
     char b[64] = {0};
-    int f = open("/data/garlic_tune.txt", O_RDONLY);
+    int f = open("/data/garlic_prof.txt", O_RDONLY);
+    e->prof_on = f >= 0;
+    if (f >= 0) close(f);
+    f = open("/data/garlic_tune.txt", O_RDONLY);
     if (f < 0) return;
     ssize_t n = read(f, b, sizeof(b) - 1);
     close(f);
@@ -730,6 +733,7 @@ static void completions(ServerConfig* cfg, ServerStatus* st, int fd, const char*
         char line[300];
         spec_stats(e, line, sizeof(line));
         say("server: %s", line);
+        spec_prof_log();
     }
 #endif
     if (failed) say("server: %s", e->error), cached = snap_n = 0;

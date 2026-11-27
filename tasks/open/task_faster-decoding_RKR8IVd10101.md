@@ -21,6 +21,12 @@ Tried, no gain: K=3, theta 0.3 / 0.7 / 0.9, sleeping 100 or 1000 µs between GPU
    (18432x2560 0.166 ms, 2560x9216 0.083, 10240x2560 0.092); the SWAR kernels move 130–139 GB/s (weights + scales),
    so they are at 92–97 % of that. Prefetching the next block (two register sets) gave nothing. The gap to 98 GB/s per
    pass is outside the products (other kernels, gaps between dispatches); ~218 is not reachable with this read.
+   Per kernel (2026-11-27, qwen3.5-4b, 197 verify passes of 3 tokens, 27.6 ms each; `/data/garlic_prof.txt` present =
+   a time per kernel in the log after each request): products 19.4 ms (122 GB/s: gate/up 6.7 at 127, the 2560-row
+   ones split-K 4 5.6 at 109, lm_head 3.1 at 117, in-proj 3.1 at 136); spec_accept 2.4 ms (one group of 256 over the
+   vocabulary); delta_rows_v 2.2 (32 groups); rmsnorm 0.8 + quant_x8 1.1 (130 dispatches); the rest ~1.6 ms in ~300
+   small dispatches (~2.5 µs each at least). Candidates: spec_accept over many groups (~2 ms), the 2560-row and
+   lm_head products to ~140 GB/s (~2 ms), rmsnorm and quant_x8 in one kernel (~1 ms).
 
 ## Gate
 `/usr/bin/python3` speed script (streamed, 400 tokens, T=0 and T=0.7, three runs after a warm-up) beats the numbers

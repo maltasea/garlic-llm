@@ -62,6 +62,11 @@ typedef struct {
     uint32_t kargs_used, kargs_cap;
     volatile uint32_t* label;
     volatile uint64_t* stamps;
+    // /data/garlic_prof.txt (server.c tune): an end stamp after every dispatch, the kernel and its groups (engine.c)
+#define PROF_MAX 2048
+    volatile uint64_t* prof;
+    const GpuKernel* prof_k[PROF_MAX];
+    uint32_t prof_g[PROF_MAX], prof_n, prof_on;
     uint64_t model, rope, layer_cache, attn_part;
     uint64_t *kc, *vc;            // per layer: KV cache (full attention) or conv state / delta-rule state (DeltaNet)
     uint64_t conv_n, state_bytes;
@@ -166,6 +171,7 @@ int engine_spec_step(Engine* e, uint32_t tok, int pos, float temperature, uint32
                      int* n_out, uint32_t* next);
 void spec_stats(const Engine* e, char* buf, int n);
 void spec_stats_reset(void);
+void spec_prof_log(void);   // the verify passes' time per kernel (prof_on)
 // The draft length cap (0 = the head off; k < 0 keeps it); returns the old one.
 int spec_kmax(int k);
 float spec_theta(float theta);   // the draft's stop threshold (theta < 0 keeps it); returns the old one

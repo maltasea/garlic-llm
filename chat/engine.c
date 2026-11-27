@@ -469,6 +469,7 @@ int engine_load(Engine* e, const char* dir, const char* model_dir, ProgressFn pr
     e->kargs_cap = KARGS_BYTES;
     e->label = (volatile uint32_t*)(uintptr_t)gpu_alloc(e, 256);
     e->stamps = (volatile uint64_t*)(uintptr_t)gpu_alloc(e, 256);
+    e->prof = (volatile uint64_t*)(uintptr_t)gpu_alloc(e, PROF_MAX * 8);
     char kp[200];   // the model folder's own kernels.bin (pc/convert_gguf.py), else the package's
     snprintf(kp, sizeof(kp), "%s/kernels.bin", model_dir);
     int own = open(kp, O_RDONLY);
@@ -785,6 +786,10 @@ static void dispatch(Engine* e, const GpuKernel* k, uint64_t kargs, uint32_t gro
     pkt3(e, 0x46, 1, 0);   // EVENT_WRITE CS_PARTIAL_FLUSH: wait for the dispatch to finish...
     put(e, EV_CS_PARTIAL_FLUSH);
     acquire(e, COHER_TCL1_KCACHE);   // ...and drop stale L1 / scalar cache lines before the next one
+    if (e->prof_on && e->prof_n < PROF_MAX) {
+        eop(e, EV_BOTTOM_OF_PIPE_TS, (uint64_t)(uintptr_t)(e->prof + e->prof_n), 3, 0);
+        e->prof_k[e->prof_n] = k, e->prof_g[e->prof_n++] = groups;
+    }
 }
 
 static uint64_t W(Engine* e, uint32_t idx) { return (uint64_t)(uintptr_t)e->model + e->t[idx].off; }
@@ -1151,6 +1156,7 @@ static int submit(Engine* e) { return submit_go(e) || submit_wait(e) ? -1 : 0; }
 static void begin(Engine* e) {
     e->ndw = 0;
     e->kargs_used = 0;
+    e->prof_n = 0;
     for (int i = 0; i < 256; i++) put(e, e->init_state[i]);
     uint32_t all[2] = {0xFFFFFFFF, 0xFFFFFFFF}, zero3[3] = {0, 0, 0};
     set_sh1(e, SH_RESOURCE_LIMITS, 0);
