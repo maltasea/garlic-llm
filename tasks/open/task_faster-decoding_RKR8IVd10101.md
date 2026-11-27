@@ -40,8 +40,14 @@ Tried, no gain: K=3, theta 0.3 / 0.7 / 0.9, sleeping 100 or 1000 µs between GPU
    Tried 2026-11-27, no gain (Garlic LLM 1.26 test build, not kept; diff in wrk/kern/delta_split.diff): delta_rows_v
    over 4 groups per head (128 groups, the output norm in a second kernel): right (largest difference 5.7e-6 of values
    up to 25.8) but still 2.2 ms per pass, 47 us per dispatch. Not the group count: each token waits on ~28 group
-   barriers (four 128-wide sums). Next if picked up: one wave (64 threads) per group, no barriers. Contract tests of
-   the gate: 12/12 pass on 1.26 (2026-11-27, qwen3.5-4b; no 9B on the console). The next app build to install must be 1.27 or later (the console has 1.26).
+   barriers (four 128-wide sums). Contract tests of the gate: 12/12 pass on 1.26 (2026-11-27, qwen3.5-4b; no 9B on
+   the console).
+   Kept 2026-11-27 (Garlic LLM 1.27): delta_rows_s, one wave per group, 2 per head (64 groups), thread = one state
+   column with all 128 rows in registers, q / k by scalar loads (no sums across threads, only wave barriers), the
+   output norm and quant_x8 in delta_norm_x8. Same output (largest difference 1.5e-5 of values up to 29, old kernel
+   side by side). delta 2.2 -> 2.0 ms per pass, verify 24.5 -> 24.0 ms, 72.2 tokens/s in the engine (66.5 streamed,
+   another text). Still ~42 us per dispatch: not the barriers; likely the 2 MB state read with 64 waves (unchecked).
+   The next app build to install must be 1.28 or later (the console has 1.27).
 
 ## Gate
 `/usr/bin/python3` speed script (streamed, 400 tokens, T=0 and T=0.7, three runs after a warm-up) beats the numbers
