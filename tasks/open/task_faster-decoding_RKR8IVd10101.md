@@ -30,6 +30,10 @@ Tried, no gain: K=3, theta 0.3 / 0.7 / 0.9, sleeping 100 or 1000 µs between GPU
    Done 2026-11-27: spec_accept over 64 groups (accept_max / _sum / _draw, then one thread decides): 2.4-2.8 ms ->
    0.08-0.21 ms; same decisions as the old kernel in 776 passes (T=0 and 0.7, both run side by side). qwen3.5-4b T=0:
    GPU 27.8 -> 25.7 ms per cycle, ~61 -> 69.5 tokens/s streamed (Garlic LLM 1.22).
+   Tried 2026-11-27, no gain (Garlic LLM 1.23 test build, not kept): more waves and splits for the products (w16_s2,
+   w16_s4, w8_s8, w16_s8). The tune picks w8_s8 for the 2560-row ones at 3 tokens (0.120 vs 0.130 ms), but in the
+   verify pass they stay at 5.6 ms (sum_split 0.23 -> 0.40); 69.9 tokens/s. Wave count is not what holds the 3-token
+   products at ~109 GB/s (1 token: ~140).
 
 ## Gate
 `/usr/bin/python3` speed script (streamed, 400 tokens, T=0 and T=0.7, three runs after a warm-up) beats the numbers
