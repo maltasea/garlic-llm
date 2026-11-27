@@ -50,9 +50,9 @@ typedef struct {
     Tensor t[MT_N];
     uint64_t base, size;          // its memory
     uint64_t model, table, kc, vc, tq_split;
-    uint64_t E, Hc, X, x, xn, O, att, Q, L, raw, xs, st, acc;
+    uint64_t E, Hc, X, x, xn, O, att, Q, L, raw, xs, st, acc, pss;
     const GpuKernel *k_amax, *k_asum, *k_adraw;
-    const GpuKernel *k_rmsx8, *k_silux8;   // (optional: without them rmsnorm / silu_mul and quant_x8 apart)
+    const GpuKernel *k_rmsx8, *k_silux8, *k_deltas, *k_dnorm;   // (optional: without them the separate kernels)
     const GpuKernel *k_emb, *k_draft, *k_accept, *k_convv, *k_commit, *k_deltav, *k_copyg, *k_rmsg;
     float theta;
     int kmax;
@@ -110,6 +110,7 @@ int spec_init(Engine* e, const char* dir) {
     s->k_emb = kern_opt(e, "embed_q4row"), s->k_draft = kern_opt(e, "draft_sample");
     s->k_amax = kern_opt(e, "accept_max"), s->k_asum = kern_opt(e, "accept_sum"), s->k_adraw = kern_opt(e, "accept_draw");
     s->k_rmsx8 = kern_opt(e, "rmsnorm_x8"), s->k_silux8 = kern_opt(e, "silu_mul_x8");
+    s->k_deltas = kern_opt(e, "delta_rows_s"), s->k_dnorm = kern_opt(e, "delta_norm_x8");
     s->k_accept = kern_opt(e, "spec_accept"), s->k_convv = kern_opt(e, "conv_silu_rows_v");
     s->k_commit = kern_opt(e, "conv_commit"), s->k_deltav = kern_opt(e, "delta_rows_v");
     s->k_copyg = kern_opt(e, "copy_f32_g"), s->k_rmsg = kern_opt(e, "rmsnorm_g");
@@ -165,6 +166,7 @@ static uint64_t spec_layout(Engine* e, uint64_t base) {
     TAKE(xs, (uint64_t)nl * (SPEC_KMAX + 1) * ld * 4);
     TAKE(st, 256);
     TAKE(acc, 29 * SPEC_ACC_G * 4);
+    TAKE(pss, (uint64_t)(SPEC_KMAX + 1) * e->n_vh * 2 * 4);   // (delta_rows_s: DSPLIT 2)
 #undef TAKE
     return p - base;
 }
@@ -492,11 +494,27 @@ static int spec_verify(Engine* e, uint32_t tok, uint32_t pos, uint32_t K, float 
             dispatch(e, s->k_convv, args(e, "pppuuup", e->pf_a, W(e, b + 3), kc, (uint32_t)e->conv_n, ld, n, raw),
                      (uint32_t)(e->conv_n + 255) / 256, 256);
             dispatch(e, e->k_copy, args(e, "ppu", e->pf_a, xs, n * ld), (n * ld + 255) / 256, 256);
-            dispatch(e, s->k_deltav,
-                     args(e, "ppppppuufuupu", e->pf_a, W(e, b + 4), W(e, b + 5), vc, W(e, b + 6), e->pf_h, e->n_kh,
-                          e->n_vh, (double)e->eps, ld, n, (uint64_t)0, 0u),
-                     e->n_vh, 256);
-            mmr(e, b + 7, e->pf_h, e->pf_x, n, 1);
+            uint32_t vd = e->n_vh * 128;
+            const Tensor* to = &e->t[b + 7];
+            if (s->k_deltas && s->k_dnorm) {
+                dispatch(e, s->k_deltas,
+                         args(e, "ppppppuuuupu", e->pf_a, W(e, b + 4), W(e, b + 5), vc, e->pf_h, s->pss, e->n_kh, e->n_vh,
+                              ld, n, (uint64_t)0, 0u),
+                         e->n_vh * 2, 64);
+                int x8 = (to->fmt == 6 || to->fmt == 8) && to->cols == vd;
+                dispatch(e, s->k_dnorm,
+                         args(e, "ppppppppuufuu", e->pf_h, s->pss, W(e, b + 6), e->pf_a, x8 ? (uint64_t)0 : e->pf_h,
+                              x8 ? e->x8 : (uint64_t)0, e->dx8, e->init8, e->n_kh, e->n_vh, (double)e->eps, ld, n),
+                         (n * vd / 32 + 7) / 8, 256);
+                if (x8) swar_mm_x8(e, b + 7, e->pf_x, n, 1, 0);
+                else mmr(e, b + 7, e->pf_h, e->pf_x, n, 1);
+            } else {
+                dispatch(e, s->k_deltav,
+                         args(e, "ppppppuufuupu", e->pf_a, W(e, b + 4), W(e, b + 5), vc, W(e, b + 6), e->pf_h, e->n_kh,
+                              e->n_vh, (double)e->eps, ld, n, (uint64_t)0, 0u),
+                         e->n_vh, 256);
+                mmr(e, b + 7, e->pf_h, e->pf_x, n, 1);
+            }
             li++;
         } else {
             uint32_t ld = e->t[b + 4].rows, nq = e->n_heads * e->head_dim, G = e->n_heads + 2 * e->n_kv;
@@ -552,10 +570,16 @@ static int spec_verify(Engine* e, uint32_t tok, uint32_t pos, uint32_t K, float 
         uint64_t cnt = s->st + ST_COMMIT * 4;
         dispatch(e, s->k_commit, args(e, "ppup", e->kc[i], raw, (uint32_t)e->conv_n, cnt), (uint32_t)(e->conv_n + 255) / 256,
                  256);
-        dispatch(e, s->k_deltav,
-                 args(e, "ppppppuufuupu", xs, W(e, b + 4), W(e, b + 5), e->vc[i], W(e, b + 6), (uint64_t)0, e->n_kh, e->n_vh,
-                      (double)e->eps, ld, n, cnt, 1u),
-                 e->n_vh, 256);
+        if (s->k_deltas)
+            dispatch(e, s->k_deltas,
+                     args(e, "ppppppuuuupu", xs, W(e, b + 4), W(e, b + 5), e->vc[i], (uint64_t)0, (uint64_t)0, e->n_kh,
+                          e->n_vh, ld, n, cnt, 1u),
+                     e->n_vh * 2, 64);
+        else
+            dispatch(e, s->k_deltav,
+                     args(e, "ppppppuufuupu", xs, W(e, b + 4), W(e, b + 5), e->vc[i], W(e, b + 6), (uint64_t)0, e->n_kh,
+                          e->n_vh, (double)e->eps, ld, n, cnt, 1u),
+                     e->n_vh, 256);
         li++;
     }
     if (submit(e)) return -1;

@@ -81,23 +81,11 @@ void rmsnorm_x8(global const float* x, global const float* w, global float* out,
     }
 }
 
-// silu_mul_rows and quant_x8 in one: h [rows][n] = silu(gu[v][j]) * gu[v][n + j] (written to h if not 0), quantized
-// into x8 / dx / init (the same arithmetic as quant_x8). 32 threads per block of 32, 8 blocks per group.
-kernel __attribute__((reqd_work_group_size(256, 1, 1)))
-void silu_mul_x8(global const float* gu, global float* h, global int* restrict x8, global float* restrict dx,
-                 global int* restrict init, uint n, uint rows) {
-    local float mx[256];
-    local int sm[256];
-    uint t = LID, k = t & 31, nb = n / 32, blk = GID * 8 + t / 32;
-    int ok = blk < nb * rows;
-    float v = 0.0f;
-    if (ok) {
-        uint row = blk / nb, j = (blk - row * nb) * 32 + k;
-        global const float* r = gu + (ulong)row * 2 * n;
-        float g = r[j];
-        v = g / (1.0f + exp_(-g)) * r[n + j];
-        if (h) h[(ulong)row * n + j] = v;
-    }
+// quant_x8 with 32 threads per block of 32 (group of 256 = 8 blocks): v = this thread's value (lane LID & 31 of block
+// blk, ok = blk is one), the same arithmetic as quant_x8
+static void x8_lanes(local float* mx, local int* sm, float v, int ok, uint blk, global int* x8, global float* dx,
+                     global int* init) {
+    uint t = LID, k = t & 31;
     mx[t] = __builtin_fabsf(v);
     BARRIER();
     for (uint s = 16; s > 0; s >>= 1) {
@@ -118,6 +106,26 @@ void silu_mul_x8(global const float* gu, global float* h, global int* restrict x
         dx[blk] = d;
         init[blk] = -8 * sm[t] * 65537;
     }
+}
+
+// silu_mul_rows and quant_x8 in one: h [rows][n] = silu(gu[v][j]) * gu[v][n + j] (written to h if not 0), quantized
+// into x8 / dx / init (the same arithmetic as quant_x8). 32 threads per block of 32, 8 blocks per group.
+kernel __attribute__((reqd_work_group_size(256, 1, 1)))
+void silu_mul_x8(global const float* gu, global float* h, global int* restrict x8, global float* restrict dx,
+                 global int* restrict init, uint n, uint rows) {
+    local float mx[256];
+    local int sm[256];
+    uint t = LID, k = t & 31, nb = n / 32, blk = GID * 8 + t / 32;
+    int ok = blk < nb * rows;
+    float v = 0.0f;
+    if (ok) {
+        uint row = blk / nb, j = (blk - row * nb) * 32 + k;
+        global const float* r = gu + (ulong)row * 2 * n;
+        float g = r[j];
+        v = g / (1.0f + exp_(-g)) * r[n + j];
+        if (h) h[(ulong)row * n + j] = v;
+    }
+    x8_lanes(mx, sm, v, ok, blk, x8, dx, init);
 }
 
 // acc += p * x (signed 24-bit operands, low 32 bits of the product); x from an SGPR, read directly by the VALU.
@@ -725,6 +733,110 @@ void delta_rows_v(global const float* x, global const float* A, global const flo
 #pragma unroll
         for (uint i = 0; i < 64; i++) S[(ulong)i * DV] = st[i];
     }
+}
+
+// delta_rows_v with one wave per group, DSPLIT groups per head: thread = state column vi, all DK rows of it in
+// registers; q and k the same for every thread (scalar loads, their norms applied to the sums), so k.S and q.S need
+// no sums across threads, and a 64-thread group's barriers are only wave barriers. The output's norm needs all DV
+// columns of the head: out gets o itself, pss [row][head][DSPLIT] the sums of o^2 of each part, and delta_norm_x8
+// finishes it.
+#define DSPLIT 2
+#define DVC (DV / DSPLIT)          // columns per group (64)
+kernel __attribute__((reqd_work_group_size(64, 1, 1)))
+void delta_rows_s(global const float* restrict x, global const float* restrict A, global const float* restrict dt_bias,
+                  global float* restrict S_all, global float* restrict out, global float* restrict pss, uint n_kh,
+                  uint n_vh, uint ldx, uint rows, global const uint* restrict count, uint store) {
+    local float red[128];
+    uint h = GID / DSPLIT, part = GID % DSPLIT, t = LID, kh = h / (n_vh / n_kh);
+    uint kd = n_kh * DK, vd = n_vh * DV, vi = part * DVC + t;
+    if (count && *count < rows) rows = *count;
+    global float* S = S_all + (ulong)h * DK * DV + vi;
+    float st[DK];
+#pragma unroll
+    for (uint i = 0; i < DK; i++) st[i] = S[(ulong)i * DV];
+    float Ah = A[h], dth = dt_bias[h];
+    for (uint r = 0; r < rows; r++) {
+        global const float* xr = x + (ulong)r * ldx;
+        global const float* q = xr + kh * DK, * k = xr + kd + kh * DK;
+        float b = xr[2 * kd + 2 * vd + h], a = xr[2 * kd + 2 * vd + n_vh + h];
+
+        float q0 = q[t], q1 = q[t + 64], k0 = k[t], k1 = k[t + 64];
+        red[t] = q0 * q0 + q1 * q1;
+        red[64 + t] = k0 * k0 + k1 * k1;
+        BARRIER();
+        for (uint s = 32; s > 0; s >>= 1) {
+            if (t < s) {
+                red[t] += red[t + s];
+                red[64 + t] += red[64 + t + s];
+            }
+            BARRIER();
+        }
+        float nq = rsq(red[0] + 1e-6f) * 0.08838834764831845f, nk = rsq(red[64] + 1e-6f);   // (1 / sqrt(128))
+
+        float beta = 1.0f / (1.0f + exp_(-b));
+        float sp = a + dth;
+        sp = sp > 20.0f ? sp : __builtin_log2f(1.0f + exp_(sp)) * 0.69314718f;   // softplus
+        float decay = exp_(Ah * sp);
+
+        float kv = 0.0f;
+#pragma unroll
+        for (uint i = 0; i < DK; i++) {
+            st[i] = st[i] * decay;
+            kv += st[i] * k[i];
+        }
+        float delta = (xr[2 * kd + h * DV + vi] - kv * nk) * beta * nk;
+        __asm__ volatile("" ::: "memory");   // (k loaded again below: not kept in 128 registers)
+        float o = 0.0f;
+#pragma unroll
+        for (uint i = 0; i < DK; i++) {
+            st[i] += k[i] * delta;
+            o += st[i] * q[i];
+        }
+        o *= nq;
+        if (out) {
+            out[(ulong)r * vd + h * DV + vi] = o;
+            BARRIER();
+            red[t] = o * o;
+            BARRIER();
+            for (uint s = 32; s > 0; s >>= 1) {
+                if (t < s) red[t] += red[t + s];
+                BARRIER();
+            }
+            if (t == 0) pss[((ulong)r * n_vh + h) * DSPLIT + part] = red[0];
+        }
+        BARRIER();   // (red is rewritten by the next token)
+    }
+    if (store) {   // (the column again from an opaque copy: its 128 addresses not kept through the loop)
+        uint c = vi;
+        __asm__ volatile("" : "+v"(c));
+        S = S_all + (ulong)h * DK * DV + c;
+#pragma unroll
+        for (uint i = 0; i < DK; i++) S[(ulong)i * DV] = st[i];
+    }
+}
+
+// The rest of delta_rows_v's output after delta_rows_s: o [rows][vd] (in out) times the head's rmsnorm (from pss),
+// gw and silu(z); into h if not 0 (may be o), quantized into x8 / dx / init (quant_x8) if x8 is not 0. 32 threads per
+// block of 32, 8 blocks per group.
+kernel __attribute__((reqd_work_group_size(256, 1, 1)))
+void delta_norm_x8(global const float* o, global const float* pss, global const float* gw, global const float* x,
+                   global float* h, global int* x8, global float* dx, global int* init, uint n_kh, uint n_vh, float eps,
+                   uint ldx, uint rows) {
+    local float mx[256];
+    local int sm[256];
+    uint kd = n_kh * DK, vd = n_vh * DV, nb = vd / 32, blk = GID * 8 + LID / 32;
+    int ok = blk < nb * rows;
+    float v = 0.0f;
+    if (ok) {
+        uint r = blk / nb, j = (blk - r * nb) * 32 + (LID & 31), hd = j / DV;
+        global const float* p = pss + ((ulong)r * n_vh + hd) * DSPLIT;
+        float ss = 0.0f;
+        for (uint i = 0; i < DSPLIT; i++) ss += p[i];
+        float rr = rsq(ss / (float)DV + eps), zz = x[(ulong)r * ldx + 2 * kd + vd + j];
+        v = o[(ulong)r * vd + j] * rr * gw[j % DV] * (zz / (1.0f + exp_(-zz)));
+        if (h) h[(ulong)r * vd + j] = v;
+    }
+    if (x8) x8_lanes(mx, sm, v, ok, blk, x8, dx, init);
 }
 
 // dst[i] = src[i] for i < n, unless the gate is set (copy_f32 for the draft chain).
