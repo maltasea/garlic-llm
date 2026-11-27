@@ -422,7 +422,6 @@ void delta_rows(global const float* x, global const float* A, global const float
     for (uint i = 0; i < 64; i++) S[(ulong)i * DV] = st[i];
 }
 
-
 // mm_q4i_rows (prefill.h) for q8 weights (fmt 9, rows as they are): lane = output row of the tile, its 32 int8 of
 // block b and their scale; the same group shape (64 rows x MM_ROWS tokens), sums and stores.
 kernel __attribute__((reqd_work_group_size(256, 1, 1)))
@@ -464,3 +463,72 @@ void mm_q8_rows(global const uchar* restrict w, global const ushort* restrict sc
         *y = accumulate ? *y + r : r;
     }
 }
+
+// mm_q8_rows' other shapes, timed against it as the q4i ones (engine.c mm_tune): mm_q8_r<R> R tokens per group,
+// mm_q8_w<R> the weights unpacked a word (4 weights) at a time; the 4 waves' sums as MM_STORE.
+#define MM_Q8_HEAD(R)                                                                    \
+    local float red[16 * 64];                                                            \
+    uint l = LID & 63, nb = cols / 32, nch = (n + (R) - 1) / (R);                        \
+    uint wv = __builtin_amdgcn_readfirstlane(LID >> 6);                                  \
+    uint tile = GID / nch, r0 = (GID % nch) * (R);                                       \
+    uint nv = n - r0 < (R) ? n - r0 : (R);                                               \
+    ulong row = (ulong)tile * 64 + l;                                                    \
+    global const uint4v* wp = (global const uint4v*)(w + row * cols);                    \
+    global const ushort* sp = sc + row * nb;                                             \
+    global const float* x0 = X + (ulong)r0 * cols;                                       \
+    float acc[R];                                                                        \
+    _Pragma("unroll") for (uint v = 0; v < (R); v++) acc[v] = 0.0f;
+
+#define MM_Q8_R(NAME, R)                                                                                          \
+    kernel __attribute__((reqd_work_group_size(256, 1, 1)))                                                      \
+    void NAME(global const uchar* restrict w, global const ushort* restrict sc, global const float* restrict X,   \
+              global float* restrict Y, uint cols, uint rows, uint n, uint accumulate) {                         \
+        MM_Q8_HEAD(R)                                                                                             \
+        for (uint b = wv; b < nb; b += 4) {                                                                       \
+            uint4v qa = wp[2 * b], qb = wp[2 * b + 1];                                                            \
+            float d = h2f(sp[b]);                                                                                 \
+            uint ws[8] = {qa.x, qa.y, qa.z, qa.w, qb.x, qb.y, qb.z, qb.w};                                        \
+            float wf[32];                                                                                         \
+            _Pragma("unroll") for (uint k = 0; k < 8; k++)                                                       \
+                _Pragma("unroll") for (uint j = 0; j < 4; j++)                                                   \
+                    wf[4 * k + j] = (float)((int)(ws[k] << (24 - 8 * j)) >> 24) * d;                              \
+            _Pragma("unroll") for (uint v = 0; v < (R); v++) {                                                   \
+                if (v < nv) {                                                                                     \
+                    global const float* xb = x0 + (ulong)v * cols + b * 32;                                       \
+                    float s = 0.0f;                                                                               \
+                    _Pragma("unroll") for (uint j = 0; j < 32; j++) s += wf[j] * xb[j];                          \
+                    acc[v] += s;                                                                                  \
+                }                                                                                                 \
+            }                                                                                                     \
+        }                                                                                                         \
+        MM_STORE(R)                                                                                               \
+    }
+
+#define MM_Q8_W(NAME, R)                                                                                          \
+    kernel __attribute__((reqd_work_group_size(256, 1, 1)))                                                      \
+    void NAME(global const uchar* restrict w, global const ushort* restrict sc, global const float* restrict X,   \
+              global float* restrict Y, uint cols, uint rows, uint n, uint accumulate) {                         \
+        MM_Q8_HEAD(R)                                                                                             \
+        for (uint b = wv; b < nb; b += 4) {                                                                       \
+            uint4v qa = wp[2 * b], qb = wp[2 * b + 1];                                                            \
+            float d = h2f(sp[b]);                                                                                 \
+            uint ws[8] = {qa.x, qa.y, qa.z, qa.w, qb.x, qb.y, qb.z, qb.w};                                        \
+            _Pragma("unroll") for (uint k = 0; k < 8; k++) {                                                     \
+                uint q = ws[k];                                                                                   \
+                float a0 = (float)((int)(q << 24) >> 24) * d, a1 = (float)((int)(q << 16) >> 24) * d;            \
+                float a2 = (float)((int)(q << 8) >> 24) * d, a3 = (float)((int)q >> 24) * d;                      \
+                _Pragma("unroll") for (uint v = 0; v < (R); v++) {                                               \
+                    if (v < nv) {                                                                                 \
+                        global const float* xr = x0 + (ulong)v * cols + b * 32 + 4 * k;                           \
+                        acc[v] += a0 * xr[0] + a1 * xr[1] + a2 * xr[2] + a3 * xr[3];                              \
+                    }                                                                                             \
+                }                                                                                                 \
+            }                                                                                                     \
+        }                                                                                                         \
+        MM_STORE(R)                                                                                               \
+    }
+
+MM_Q8_R(mm_q8_r8, 8)
+MM_Q8_R(mm_q8_r32, 32)
+MM_Q8_W(mm_q8_w16, 16)
+MM_Q8_W(mm_q8_w32, 32)

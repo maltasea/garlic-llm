@@ -976,7 +976,8 @@ static void step(Engine* e, uint32_t pos, uint32_t forced, uint32_t slot, int sa
 // for up to 32 tokens (matrix x matrix), each DeltaNet state is loaded and stored once per batch, and the attention
 // runs token by token over the cache with the decode kernels. Residual adds are folded into the products.
 
-// Y (+)= W X for n rows of X (q4i or q3i), with the kernel mm_tune found fastest for this shape (else the plain one).
+// Y (+)= W X for n rows of X (q4i, q3i or q8), with the kernel mm_tune found fastest for this shape (else the plain
+// one).
 static void mm_with(Engine* e, const GpuKernel* k, uint32_t r, uint32_t idx, uint64_t X, uint64_t Y, uint32_t n,
                     uint32_t accumulate) {
     const Tensor* t = &e->t[idx];
@@ -1353,8 +1354,10 @@ int engine_run(Engine* e, const uint32_t* tokens, int n, int pos0, float tempera
 // tokens (3 runs each, the input a fixed pattern) and keep the fastest whose result matches mm_q*i_rows (sampled,
 // relative difference under 1e-4). ~1 s at start-up; one log line per shape.
 static void mm_tune(Engine* e) {
-    static const char* names[2][5] = {{"mm_q4i_rows", "mm_q4i_r8", "mm_q4i_r32", "mm_q4i_w16", "mm_q4i_w32"},
-                                      {"mm_q3i_rows", "mm_q3i_r8", "mm_q3i_r32", "mm_q3i_w16", "mm_q3i_w32"}};
+    static const char* names[3][5] = {{"mm_q4i_rows", "mm_q4i_r8", "mm_q4i_r32", "mm_q4i_w16", "mm_q4i_w32"},
+                                      {"mm_q3i_rows", "mm_q3i_r8", "mm_q3i_r32", "mm_q3i_w16", "mm_q3i_w32"},
+                                      {"mm_q8_rows", "mm_q8_r8", "mm_q8_r32", "mm_q8_w16", "mm_q8_w32"}};
+    static const char* label[3] = {"q4i", "q3i", "q8"};
     static const uint32_t rr[5] = {16, 8, 32, 16, 32};
     e->pf_nmm = 0;
     if (!e->pf) return;
@@ -1363,17 +1366,17 @@ static void mm_tune(Engine* e) {
         uint32_t m[4] = {b + (full ? 4 : 2), b + (full ? 5 : 7), b + (full ? 6 : 8), b + (full ? 7 : 9)};
         for (int j = 0; j < 4 && e->pf_nmm < 8; j++) {
             const Tensor* t = &e->t[m[j]];
-            if (t->fmt == 6 || t->fmt == 8 || t->fmt == 9) continue;   // (q4s / q3s: swar_tune; q8: one kernel)
+            if (t->fmt == 6 || t->fmt == 8) continue;   // (q4s / q3s: swar_tune)
             int seen = 0;
             for (int s = 0; s < e->pf_nmm; s++)
                 seen |= e->pf_mm[s].fmt == t->fmt && e->pf_mm[s].rows == t->rows && e->pf_mm[s].cols == t->cols;
             if (seen) continue;
-            int q3 = t->fmt == 5;
+            int kind = t->fmt == 9 ? 2 : t->fmt == 5;   // (0 q4i, 1 q3i, 2 q8: the row of names / label)
             float* X = (float*)(uintptr_t)e->pf_h;
             for (uint32_t k = 0; k < PF_ROWS * t->cols; k++) X[k] = (float)(((k * 2654435761u) >> 16) & 1023) / 512.0f - 1.0f;
             __asm__ volatile("sfence" ::: "memory");
             char line[400];
-            int o = snprintf(line, sizeof(line), "mm tune %ux%u %s:", t->rows, t->cols, q3 ? "q3i" : "q4i");
+            int o = snprintf(line, sizeof(line), "mm tune %ux%u %s:", t->rows, t->cols, label[kind]);
             int ent = e->pf_nmm++;
             e->pf_mm[ent].fmt = t->fmt, e->pf_mm[ent].rows = t->rows, e->pf_mm[ent].cols = t->cols;
             for (int s = 0; s < 2; s++) {
@@ -1382,12 +1385,12 @@ static void mm_tune(Engine* e) {
                 volatile float* Y = (volatile float*)(uintptr_t)e->pf_a;
                 uint64_t ny = (uint64_t)n * t->rows, stride = ny / 2048 + 1;
                 double best = 1e9;
-                e->pf_mm[ent].k[s] = q3 ? e->k_mm3r : e->k_mm4r, e->pf_mm[ent].r[s] = 16;
+                e->pf_mm[ent].k[s] = kind == 2 ? e->k_mm8r : kind ? e->k_mm3r : e->k_mm4r, e->pf_mm[ent].r[s] = 16;
                 o += snprintf(line + o, sizeof(line) - o, " n=%u", n);
                 for (int v = 0; v < 5; v++) {
                     const GpuKernel* k = NULL;
                     for (int q = 0; q < e->nk; q++)
-                        if (!strcmp(e->k[q].name, names[q3][v])) k = &e->k[q];
+                        if (!strcmp(e->k[q].name, names[kind][v])) k = &e->k[q];
                     if (!k) continue;
                     begin(e);
                     for (int rep = 0; rep < 3; rep++) mm_with(e, k, rr[v], m[j], e->pf_h, e->pf_a, n, 0);
@@ -1404,10 +1407,11 @@ static void mm_tune(Engine* e) {
                     }
                     if (v == 0) nsamp = c;
                     int ok = c == nsamp && md <= 1e-4f * (mx > 0 ? mx : 1);
-                    o += snprintf(line + o, sizeof(line) - o, " %s %.2f%s", names[q3][v] + 7, dt * 1e3, ok ? "" : " WRONG");
+                    o += snprintf(line + o, sizeof(line) - o, " %s %.2f%s", strrchr(names[kind][v], '_') + 1, dt * 1e3,
+                                  ok ? "" : " WRONG");
                     if (ok && dt < best) best = dt, e->pf_mm[ent].k[s] = k, e->pf_mm[ent].r[s] = rr[v];
                 }
-                o += snprintf(line + o, sizeof(line) - o, " ms -> %s;", e->pf_mm[ent].k[s]->name + 7);
+                o += snprintf(line + o, sizeof(line) - o, " ms -> %s;", strrchr(e->pf_mm[ent].k[s]->name, '_') + 1);
             }
             say("%s", line);
         }
