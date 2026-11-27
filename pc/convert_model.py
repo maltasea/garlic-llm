@@ -3,11 +3,15 @@
                keep list's row order, then the input embedding rows (q4row, read by the CPU), then the ids record
   model.idx    PMQ5 (as convert_9b_q4s.py write_index), the weights path a bare name: the folder's weights.bin
   mtp.bin/.idx the MTP head when the checkpoint has one (as convert_9b_q4s.py --mtp)
-All q4 (pc/q4.py), no q3. Needs numpy only; reads the safetensors files with numpy.memmap.
+All q4 (pc/q4.py), no q3; with --q8 every matrix and the embedding in q8 instead (fmt 9, as pc/convert_gguf.py's
+embedder: int8 rows, then fp16 scales per block of 32, d = max |w| / 127 as llama.cpp's Q8_0), the embedding on the
+GPU; from a Q8_0 GGUF that gives its values exactly (the count printed at the end). Needs numpy only; reads the
+safetensors files with numpy.memmap.
 
   .venv/bin/python pc/convert_model.py models/Qwen3.5-2B [--id=qwen3.5-2b]    -> models/ps4/<id>/
   .venv/bin/python pc/convert_model.py ~/models/Qwen3.5-4B-Q5_K_M.gguf --id=qwen3.5-4b [--mtp=models/Qwen3.5-4B-mtp]
       (a GGUF: GGUFCheckpoint; its MTP head from pc/fetch_mtp.py)
+  .venv/bin/python pc/convert_model.py ~/models/strands-decider-2B-soz-Q8_0.gguf --id=strands-decider-2b-soz --q8
 """
 import json
 import struct
@@ -21,7 +25,7 @@ ROOT = HERE.parent
 sys.path.insert(0, str(HERE))
 from q4 import pad128, q4_of, quantize_q4, to_q4s  # noqa: E402
 
-FMT = {"q4s": 6, "ids": 7, "q4row": 4}   # (as convert_9b_q4s.py FMT)
+FMT = {"q4s": 6, "ids": 7, "q4row": 4, "q8": 9}   # (as convert_9b_q4s.py FMT; q8 as convert_gguf.py)
 
 KEEP = HERE / "vocab_order.npy"   # every token id, most frequent first (lm_head rows in this order)
 ND = 32768                        # the MTP draft's rows: the first ND of lm_head
@@ -184,6 +188,8 @@ def main():
         ck = Checkpoint(src)
     assert c["model_type"] == "qwen3_5_text", c["model_type"]
     keep = np.load(KEEP).astype(np.int64)
+    q8_all = "--q8" in sys.argv
+    exact = [0, 0]   # q8 matrices whose values are their source's exactly (a Q8_0 GGUF: all), of all
     P = "model.language_model."
     nh, hd = c["num_attention_heads"], c["head_dim"]
 
@@ -204,11 +210,34 @@ def main():
         wb, sb = b"".join(p[0] for p in parts), b"".join(p[1] for p in parts)
         put(key, wb + sb, rows=q.shape[0], cols=w.shape[1], scales=len(wb), fmt="q4s")
 
+    def q8(key, w):
+        """w in q8 (fmt 9): int8 [rows][cols] then fp16 scales [rows][cols / 32], the rows padded to 64."""
+        rows, cols = w.shape
+        qs, ds, same = [], [], True
+        for r in range(0, rows, 8192):
+            b = np.ascontiguousarray(w[r:r + 8192], np.float32).reshape(-1, cols // 32, 32)
+            d = np.abs(b).max(axis=2, keepdims=True) / 127
+            q = np.rint(np.divide(b, d, out=np.zeros_like(b), where=d > 0))
+            d16 = d.astype(np.float16)
+            same = same and np.array_equal(q * d16.astype(np.float32), b)
+            qs.append(q.astype(np.int8).reshape(-1, cols)), ds.append(d16.reshape(-1, cols // 32))
+        pad = -rows % 64
+        q = np.concatenate(qs + [np.zeros((pad, cols), np.int8)])
+        d16 = np.concatenate(ds + [np.zeros((pad, cols // 32), np.float16)])
+        put(key, q.tobytes() + d16.tobytes(), rows=q.shape[0], cols=cols, scales=q.nbytes, fmt="q8")
+        exact[0] += same
+        exact[1] += 1
+
+    mat = q8 if q8_all else q4s
+
     def wqkv(a):   # q_proj per head [query | gate] -> q | k | v | gate rows
         qg = ck[a + "q_proj.weight"].reshape(nh, 2, hd, -1)
         q, gate = qg[:, 0].reshape(nh * hd, -1), qg[:, 1].reshape(nh * hd, -1)
         return np.concatenate([q, ck[a + "k_proj.weight"], ck[a + "v_proj.weight"], gate])
 
+    emb = ck[P + "embed_tokens.weight"]
+    if q8_all:   # (the embedding on the GPU, embed_q8; first: it is the index's first record)
+        q8("embed", emb)
     f32("final_norm", 1.0 + ck[P + "norm.weight"])
     for i, kind in enumerate(c["layer_types"]):
         p = f"{P}layers.{i}."
@@ -218,45 +247,46 @@ def main():
             a = p + "self_attn."
             f32(f"{i}.q_norm", 1.0 + ck[a + "q_norm.weight"])
             f32(f"{i}.k_norm", 1.0 + ck[a + "k_norm.weight"])
-            q4s(f"{i}.wqkv", wqkv(a))
-            q4s(f"{i}.wo", ck[a + "o_proj.weight"])
+            mat(f"{i}.wqkv", wqkv(a))
+            mat(f"{i}.wo", ck[a + "o_proj.weight"])
         else:
             a = p + "linear_attn."
-            q4s(f"{i}.w_in", np.concatenate([ck[a + "in_proj_qkv.weight"], ck[a + "in_proj_z.weight"],
+            mat(f"{i}.w_in", np.concatenate([ck[a + "in_proj_qkv.weight"], ck[a + "in_proj_z.weight"],
                                              ck[a + "in_proj_b.weight"], ck[a + "in_proj_a.weight"]]))
             f32(f"{i}.conv", ck[a + "conv1d.weight"].reshape(-1, c["linear_conv_kernel_dim"]))
             f32(f"{i}.A", -np.exp(ck[a + "A_log"]))
             f32(f"{i}.dt_bias", ck[a + "dt_bias"])
             f32(f"{i}.gnorm", ck[a + "norm.weight"])
-            q4s(f"{i}.wout", ck[a + "out_proj.weight"])
-        q4s(f"{i}.wgu", np.concatenate([ck[p + "mlp.gate_proj.weight"], ck[p + "mlp.up_proj.weight"]]))
-        q4s(f"{i}.wdown", ck[p + "mlp.down_proj.weight"])
+            mat(f"{i}.wout", ck[a + "out_proj.weight"])
+        mat(f"{i}.wgu", np.concatenate([ck[p + "mlp.gate_proj.weight"], ck[p + "mlp.up_proj.weight"]]))
+        mat(f"{i}.wdown", ck[p + "mlp.down_proj.weight"])
         print(f"layer {i} ({kind}): {out.tell() / 2**20:.0f} MiB", flush=True)
-    emb = ck[P + "embed_tokens.weight"]
     head = emb if "lm_head.weight" not in ck else ck["lm_head.weight"]   # (tied: the embedding)
-    q4s("lm_head", head[keep])
+    mat("lm_head", head[keep])
     tensors["lm_head"]["vocab"] = len(keep)
     gpu_size = out.tell()
-    rows, cols = emb.shape   # input embedding, a record per row: nibbles then fp16 scales
-    rowbytes = cols // 2 + cols // 32 * 2
-    start = out.tell()
-    for r0 in range(0, rows, 8192):
-        packed, d16 = quantize_q4(emb[r0:r0 + 8192])
-        out.write(np.concatenate([packed, d16.view(np.uint8)], axis=1).tobytes())
-    tensors["embed"] = dict(offset=start, size=rows * rowbytes, rows=rows, cols=cols, scales=cols // 2,
-                            rowbytes=rowbytes, fmt="q4row")
-    out.write(b"\0" * ((-out.tell()) % 256))
+    rows, cols = emb.shape
+    if not q8_all:   # input embedding, a record per row: nibbles then fp16 scales
+        rowbytes = cols // 2 + cols // 32 * 2
+        start = out.tell()
+        for r0 in range(0, rows, 8192):
+            packed, d16 = quantize_q4(emb[r0:r0 + 8192])
+            out.write(np.concatenate([packed, d16.view(np.uint8)], axis=1).tobytes())
+        tensors["embed"] = dict(offset=start, size=rows * rowbytes, rows=rows, cols=cols, scales=cols // 2,
+                                rowbytes=rowbytes, fmt="q4row")
+        out.write(b"\0" * ((-out.tell()) % 256))
     ids = keep.astype(np.uint32).tobytes()
     put("ids", ids, rows=len(keep), cols=1, scales=0, fmt="ids")
     size = out.tell()
     out.close()
-    write_index(out_dir, dict(c, vocab_size=len(keep)), tensors, gpu_size)
-    print(f"{mid}/weights.bin: {size / 2**20:.0f} MiB, GPU part {gpu_size / 2**20:.0f} MiB")
-    if c.get("mtp_num_hidden_layers") and "mtp.fc.weight" in ck:
+    write_index(out_dir, dict(c, vocab_size=len(keep)), tensors, gpu_size, cpu_embed=not q8_all)
+    print(f"{mid}/weights.bin: {size / 2**20:.0f} MiB, GPU part {gpu_size / 2**20:.0f} MiB"
+          f"{f', q8: {exact[0]} of {exact[1]} matrices exactly their source values' if q8_all else ''}")
+    if c.get("mtp_num_hidden_layers") and "mtp.fc.weight" in ck and not q8_all:   # (MTP: q4s only, spec.h)
         mtp(out_dir, ck, c, keep, tensors["embed"], wqkv)
 
 
-def write_index(out_dir, c, t, gpu_size):
+def write_index(out_dir, c, t, gpu_size, cpu_embed=True):
     """model.idx: as convert_9b_q4s.py write_index, the weights a bare name (the folder's weights.bin)."""
     order, mask = ["embed", "final_norm"], 0
     for i, kind in enumerate(c["layer_types"]):
@@ -271,7 +301,7 @@ def write_index(out_dir, c, t, gpu_size):
                        c["num_attention_heads"], c["num_key_value_heads"], c["head_dim"], c["vocab_size"], 8192,
                        IM_END, EOT, c["rms_norm_eps"], rp["rope_theta"], b"weights.bin", gpu_size, len(order))
     head += struct.pack("<8I", c["linear_num_key_heads"], c["linear_num_value_heads"], c["linear_key_head_dim"],
-                        c["linear_value_head_dim"], rope_dim, mask, IM_START, 1 | 2 | 4)
+                        c["linear_value_head_dim"], rope_dim, mask, IM_START, 1 | 2 * cpu_embed | 4)
     recs = [struct.pack("<QQIIQI", t[k]["offset"], t[k]["size"], t[k].get("rows", 0), t[k].get("cols", 0),
                         t[k].get("scales", 0), FMT.get(t[k].get("fmt"), 0)) for k in order]
     (out_dir / "model.idx").write_bytes(head + b"".join(recs))

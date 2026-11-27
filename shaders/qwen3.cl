@@ -14,54 +14,6 @@
 #include "common.h"
 #include "attn.h"
 
-// ---- 8-bit weights ("q8", fmt 9: the embedder, pc/convert_gguf.py) -----------------------------------------------
-// GGUF's Q8_0 values as they are: per row cols int8, then (separately) one fp16 scale per block of 32
-// [rows][cols / 32]; w = q * d.
-
-// y = W x for 4 rows per 64-thread group; a lane takes 16 weights (half a block) at a time, so a row of 1024 keeps
-// all 64 lanes busy.
-kernel __attribute__((reqd_work_group_size(64, 1, 1)))
-void matvec_q8(global const uchar* w, global const ushort* scales, global const float* x, global float* y,
-               uint cols) {
-    local float red[4][64];
-    uint lane = LID, r0 = GID * 4, nb = cols / 32;
-    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    for (uint h = lane; h < cols / 16; h += 64) {
-        float xh[16];
-        global const float4v* xv = (global const float4v*)(x + h * 16);
-        for (uint k = 0; k < 4; k++) {
-            float4v v = xv[k];
-            xh[4 * k] = v.x; xh[4 * k + 1] = v.y; xh[4 * k + 2] = v.z; xh[4 * k + 3] = v.w;
-        }
-        for (uint r = 0; r < 4; r++) {
-            ulong row = r0 + r;
-            uint4v q = *(global const uint4v*)(w + row * cols + h * 16);
-            uint words[4] = {q.x, q.y, q.z, q.w};
-            float s = 0.0f;
-            for (uint k = 0; k < 4; k++)
-                for (uint b = 0; b < 4; b++) s += (float)((int)(words[k] << (24 - 8 * b)) >> 24) * xh[4 * k + b];
-            acc[r] += h2f(scales[row * nb + h / 2]) * s;
-        }
-    }
-    for (uint r = 0; r < 4; r++) red[r][lane] = acc[r];
-    BARRIER();
-    for (uint s = 32; s > 0; s >>= 1) {
-        if (lane < s)
-            for (uint r = 0; r < 4; r++) red[r][lane] += red[r][lane + s];
-        BARRIER();
-    }
-    if (lane < 4) y[r0 + lane] = red[lane][0];
-}
-
-// x = dequantized row `token` of a q8 embedding (token from `forced` or the last pick).
-kernel __attribute__((reqd_work_group_size(256, 1, 1)))
-void embed_q8(global const schar* w, global const ushort* scales, global const uint* last, uint forced,
-              global float* x, uint cols) {
-    uint tok = forced != NO_TOKEN ? forced : *last;
-    ulong row = (ulong)tok * cols;
-    for (uint i = LID; i < cols; i += 256) x[i] = (float)w[row + i] * h2f(scales[(row + i) >> 5]);
-}
-
 // LFM2's short convolution, in place: in = B | C | x (n channels each) -> in[0, n) = C * (w0 s0 + w1 s1 + w2 B x);
 // the state keeps the last 2 B x per channel. w: [n][3]; state: [n][2] (zero at the start of a conversation).
 kernel __attribute__((reqd_work_group_size(256, 1, 1)))
@@ -80,48 +32,6 @@ void short_conv(global float* in, global const float* w, global float* state, ui
 #define DK 128
 #define DV 128
 #include "prefill.h"
-
-// mm_q4i_rows (prefill.h) for q8 weights (fmt 9, rows as they are): lane = output row of the tile, its 32 int8 of
-// block b and their scale; the same group shape (64 rows x MM_ROWS tokens), sums and stores.
-kernel __attribute__((reqd_work_group_size(256, 1, 1)))
-void mm_q8_rows(global const uchar* restrict w, global const ushort* restrict sc, global const float* restrict X,
-                global float* restrict Y, uint cols, uint rows, uint n, uint accumulate) {
-    local float part[4][MM_ROWS][64];
-    uint l = LID & 63, nb = cols / 32, nch = (n + MM_ROWS - 1) / MM_ROWS;
-    uint wv = __builtin_amdgcn_readfirstlane(LID >> 6);
-    uint tile = GID / nch, r0 = (GID % nch) * MM_ROWS;
-    uint nv = n - r0 < MM_ROWS ? n - r0 : MM_ROWS;
-    ulong row = (ulong)tile * 64 + l;
-    global const uint4v* wp = (global const uint4v*)(w + row * cols);
-    global const ushort* sp = sc + row * nb;
-    global const float* x0 = X + (ulong)r0 * cols;
-    float acc[MM_ROWS];
-    for (uint v = 0; v < MM_ROWS; v++) acc[v] = 0.0f;
-    for (uint b = wv; b < nb; b += 4) {
-        uint4v qa = wp[2 * b], qb = wp[2 * b + 1];
-        float d = h2f(sp[b]);
-        uint ws[8] = {qa.x, qa.y, qa.z, qa.w, qb.x, qb.y, qb.z, qb.w};
-        float wf[32];
-        for (uint k = 0; k < 8; k++)
-            for (uint j = 0; j < 4; j++) wf[4 * k + j] = (float)((int)(ws[k] << (24 - 8 * j)) >> 24) * d;
-#pragma unroll
-        for (uint v = 0; v < MM_ROWS; v++) {
-            if (v < nv) {
-                global const float* xb = x0 + (ulong)v * cols + b * 32;
-                float s = 0.0f;
-                for (uint j = 0; j < 32; j++) s += wf[j] * xb[j];
-                acc[v] += s;
-            }
-        }
-    }
-    for (uint v = 0; v < MM_ROWS; v++) part[wv][v][l] = acc[v];
-    BARRIER();
-    for (uint v = wv; v < nv; v += 4) {
-        float r = part[0][v][l] + part[1][v][l] + part[2][v][l] + part[3][v][l];
-        global float* y = Y + (ulong)(r0 + v) * rows + tile * 64 + l;
-        *y = accumulate ? *y + r : r;
-    }
-}
 
 // short_conv for `rows` consecutive tokens: in rows of 3n (B | C | x), out rows of n; the state stays in registers.
 kernel __attribute__((reqd_work_group_size(256, 1, 1)))
