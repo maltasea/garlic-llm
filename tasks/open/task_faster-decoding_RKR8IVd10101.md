@@ -34,6 +34,9 @@ Tried, no gain: K=3, theta 0.3 / 0.7 / 0.9, sleeping 100 or 1000 µs between GPU
    w16_s4, w8_s8, w16_s8). The tune picks w8_s8 for the 2560-row ones at 3 tokens (0.120 vs 0.130 ms), but in the
    verify pass they stay at 5.6 ms (sum_split 0.23 -> 0.40); 69.9 tokens/s. Wave count is not what holds the 3-token
    products at ~109 GB/s (1 token: ~140).
+   Done 2026-11-27: rmsnorm and silu_mul write the products' int8 input themselves (rmsnorm_x8, silu_mul_x8: 97
+   quant_x8 dispatches fewer per pass, the same bits: T=0 text identical to the old path in the same load). Verify pass
+   25.3 -> 24.5 ms, 70.3 tokens/s (Garlic LLM 1.25). Left after it: delta_rows_v 2.2 ms on 32 groups.
 
 ## Gate
 `/usr/bin/python3` speed script (streamed, 400 tokens, T=0 and T=0.7, three runs after a warm-up) beats the numbers

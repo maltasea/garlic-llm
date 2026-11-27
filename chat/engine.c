@@ -841,15 +841,20 @@ static void swar_chunk(Engine* e, const Tensor* t, uint64_t w, int v, uint32_t c
         dispatch(e, e->k_sumsplit, args(e, "ppuuup", e->yp, y, c * t->rows, S, acc, gate), (c * t->rows + 255) / 256, 256);
 }
 
-static void swar_mm(Engine* e, uint32_t idx, uint64_t X, uint64_t Y, uint32_t n, uint32_t acc, uint64_t gate) {
+// the products of swar_mm for activations already in x8 / dx8 / init8
+static void swar_mm_x8(Engine* e, uint32_t idx, uint64_t Y, uint32_t n, uint32_t acc, uint64_t gate) {
     const Tensor* t = &e->t[idx];
     uint64_t w = W(e, idx);
-    uint32_t nb = t->cols / 32;
-    dispatch(e, e->k_qx8, args(e, "ppppup", X, e->x8, e->dx8, e->init8, n * nb, gate), (n * nb + 255) / 256, 256);
     for (uint32_t t0 = 0; t0 < n; t0 += 4) {
         uint32_t c = n - t0 < 4 ? n - t0 : 4;
         swar_chunk(e, t, w, swar_variant(e, t, c), c, t0, Y, acc, gate);
     }
+}
+
+static void swar_mm(Engine* e, uint32_t idx, uint64_t X, uint64_t Y, uint32_t n, uint32_t acc, uint64_t gate) {
+    uint32_t nb = e->t[idx].cols / 32;
+    dispatch(e, e->k_qx8, args(e, "ppppup", X, e->x8, e->dx8, e->init8, n * nb, gate), (n * nb + 255) / 256, 256);
+    swar_mm_x8(e, idx, Y, n, acc, gate);
 }
 
 static void matvec(Engine* e, uint32_t idx, uint64_t x, uint64_t y) {

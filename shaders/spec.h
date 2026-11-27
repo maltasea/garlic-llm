@@ -42,6 +42,84 @@ void quant_x8(global const float* restrict x, global int* restrict x8, global fl
     init[i] = -8 * s * 65537;
 }
 
+// quant_x8 of one block of 32 values (the same arithmetic): o = x8 of the block, its dx and init
+static void x8_block(const float* v, global int* o, global float* dx, global int* init) {
+    float m = 0.0f;
+    for (uint k = 0; k < 32; k += 4)
+        m = __builtin_fmaxf(m, __builtin_fmaxf(__builtin_fmaxf(__builtin_fabsf(v[k]), __builtin_fabsf(v[k + 1])),
+                                               __builtin_fmaxf(__builtin_fabsf(v[k + 2]), __builtin_fabsf(v[k + 3]))));
+    float d = m / 127.0f, inv = m > 0.0f ? 127.0f / m : 0.0f;
+    int s = 0;
+    for (uint k = 0; k < 32; k += 4) {
+        int4v q = {(int)__builtin_rintf(v[k] * inv), (int)__builtin_rintf(v[k + 1] * inv),
+                   (int)__builtin_rintf(v[k + 2] * inv), (int)__builtin_rintf(v[k + 3] * inv)};
+        *(global int4v*)(o + k) = q;
+        s += q.x + q.y + q.z + q.w;
+    }
+    *dx = d;
+    *init = -8 * s * 65537;
+}
+
+// rmsnorm_rows and quant_x8 in one: row GID of x [rows][n] normalised (out, if not 0, gets it as rmsnorm_rows writes
+// it) and quantized into x8 / dx / init (as quant_x8 of out). One thread per block of 32 for the second part.
+kernel __attribute__((reqd_work_group_size(256, 1, 1)))
+void rmsnorm_x8(global const float* x, global const float* w, global float* out, global int* restrict x8,
+                global float* restrict dx, global int* restrict init, uint n, float eps) {
+    local float red[256];
+    uint row = GID, nb = n / 32;
+    x += (ulong)row * n;
+    float ss = 0.0f;
+    for (uint i = LID; i < n; i += 256) ss += x[i] * x[i];
+    float r = rsq(group_sum(red, ss) / (float)n + eps);
+    for (uint b = LID; b < nb; b += 256) {
+        float v[32];
+        for (uint k = 0; k < 32; k++) v[k] = x[b * 32 + k] * r * w[b * 32 + k];
+        if (out)
+            for (uint k = 0; k < 32; k++) out[(ulong)row * n + b * 32 + k] = v[k];
+        uint i = row * nb + b;
+        x8_block(v, x8 + (ulong)i * 32, dx + i, init + i);
+    }
+}
+
+// silu_mul_rows and quant_x8 in one: h [rows][n] = silu(gu[v][j]) * gu[v][n + j] (written to h if not 0), quantized
+// into x8 / dx / init (the same arithmetic as quant_x8). 32 threads per block of 32, 8 blocks per group.
+kernel __attribute__((reqd_work_group_size(256, 1, 1)))
+void silu_mul_x8(global const float* gu, global float* h, global int* restrict x8, global float* restrict dx,
+                 global int* restrict init, uint n, uint rows) {
+    local float mx[256];
+    local int sm[256];
+    uint t = LID, k = t & 31, nb = n / 32, blk = GID * 8 + t / 32;
+    int ok = blk < nb * rows;
+    float v = 0.0f;
+    if (ok) {
+        uint row = blk / nb, j = (blk - row * nb) * 32 + k;
+        global const float* r = gu + (ulong)row * 2 * n;
+        float g = r[j];
+        v = g / (1.0f + exp_(-g)) * r[n + j];
+        if (h) h[(ulong)row * n + j] = v;
+    }
+    mx[t] = __builtin_fabsf(v);
+    BARRIER();
+    for (uint s = 16; s > 0; s >>= 1) {
+        if (k < s) mx[t] = __builtin_fmaxf(mx[t], mx[t + s]);
+        BARRIER();
+    }
+    float m = mx[t - k];
+    float d = m / 127.0f, inv = m > 0.0f ? 127.0f / m : 0.0f;
+    int q = (int)__builtin_rintf(v * inv);
+    if (ok) x8[(ulong)blk * 32 + k] = q;
+    sm[t] = q;
+    BARRIER();
+    for (uint s = 16; s > 0; s >>= 1) {
+        if (k < s) sm[t] += sm[t + s];
+        BARRIER();
+    }
+    if (ok && k == 0) {
+        dx[blk] = d;
+        init[blk] = -8 * sm[t] * 65537;
+    }
+}
+
 // acc += p * x (signed 24-bit operands, low 32 bits of the product); x from an SGPR, read directly by the VALU.
 #define SWAR_MAD(acc, p, xs) __asm__("v_mad_i32_i24 %0, %1, %2, %0" : "+v"(acc) : "v"(p), "s"(xs))
 

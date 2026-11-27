@@ -52,6 +52,7 @@ typedef struct {
     uint64_t model, table, kc, vc, tq_split;
     uint64_t E, Hc, X, x, xn, O, att, Q, L, raw, xs, st, acc;
     const GpuKernel *k_amax, *k_asum, *k_adraw;
+    const GpuKernel *k_rmsx8, *k_silux8;   // (optional: without them rmsnorm / silu_mul and quant_x8 apart)
     const GpuKernel *k_emb, *k_draft, *k_accept, *k_convv, *k_commit, *k_deltav, *k_copyg, *k_rmsg;
     float theta;
     int kmax;
@@ -108,6 +109,7 @@ int spec_init(Engine* e, const char* dir) {
     free(d);
     s->k_emb = kern_opt(e, "embed_q4row"), s->k_draft = kern_opt(e, "draft_sample");
     s->k_amax = kern_opt(e, "accept_max"), s->k_asum = kern_opt(e, "accept_sum"), s->k_adraw = kern_opt(e, "accept_draw");
+    s->k_rmsx8 = kern_opt(e, "rmsnorm_x8"), s->k_silux8 = kern_opt(e, "silu_mul_x8");
     s->k_accept = kern_opt(e, "spec_accept"), s->k_convv = kern_opt(e, "conv_silu_rows_v");
     s->k_commit = kern_opt(e, "conv_commit"), s->k_deltav = kern_opt(e, "delta_rows_v");
     s->k_copyg = kern_opt(e, "copy_f32_g"), s->k_rmsg = kern_opt(e, "rmsnorm_g");
@@ -439,6 +441,22 @@ void spec_prof_log(void) {
     prof_nt = prof_passes = 0, prof_end = 0;
 }
 
+// rmsnorm of the n rows of pf_x with the weights wn (into out; 0 = pf_xn), then Y = W_idx of that: in one kernel with
+// the quantization of the product's input (rmsnorm_x8) when W_idx is a SWAR matrix
+static void norm_mm(Engine* e, uint64_t wn, uint64_t out, uint32_t idx, uint64_t Y, uint32_t n) {
+    const Tensor* t = &e->t[idx];
+    uint32_t H = e->hidden;
+    if (g_spec.k_rmsx8 && (t->fmt == 6 || t->fmt == 8) && t->cols == H) {
+        dispatch(e, g_spec.k_rmsx8, args(e, "ppppppuf", e->pf_x, wn, out, e->x8, e->dx8, e->init8, H, (double)e->eps), n,
+                 256);
+        swar_mm_x8(e, idx, Y, n, 0, 0);
+        return;
+    }
+    if (!out) out = e->pf_xn;
+    dispatch(e, e->k_rmsr, args(e, "pppuf", e->pf_x, wn, out, H, (double)e->eps), n, 256);
+    mmr(e, idx, out, Y, n, 0);
+}
+
 // Submission V: the 9B over [tok, d_1..d_K] at pos..pos+K, acceptance, commit. Hc rows 1..K+1 get the final-norm
 // hidden states (Hc row 0 keeps the carry: h at pos - 1).
 static int spec_verify(Engine* e, uint32_t tok, uint32_t pos, uint32_t K, float inv_temp, uint32_t seed) {
@@ -466,12 +484,11 @@ static int spec_verify(Engine* e, uint32_t tok, uint32_t pos, uint32_t K, float 
         int full = e->full_mask >> i & 1;
         uint32_t mlp = b + (full ? 6 : 8);
         uint64_t kc = e->kc[i], vc = e->vc[i];
-        dispatch(e, e->k_rmsr, args(e, "pppuf", e->pf_x, W(e, b), e->pf_xn, H, (double)e->eps), n, 256);
         if (!full) {
             uint32_t ld = e->t[b + 2].rows;
             uint64_t raw = s->raw + (uint64_t)li * (SPEC_KMAX + 1) * e->conv_n * 4;
             uint64_t xs = s->xs + (uint64_t)li * (SPEC_KMAX + 1) * ld * 4;
-            mmr(e, b + 2, e->pf_xn, e->pf_a, n, 0);
+            norm_mm(e, W(e, b), 0, b + 2, e->pf_a, n);
             dispatch(e, s->k_convv, args(e, "pppuuup", e->pf_a, W(e, b + 3), kc, (uint32_t)e->conv_n, ld, n, raw),
                      (uint32_t)(e->conv_n + 255) / 256, 256);
             dispatch(e, e->k_copy, args(e, "ppu", e->pf_a, xs, n * ld), (n * ld + 255) / 256, 256);
@@ -484,7 +501,7 @@ static int spec_verify(Engine* e, uint32_t tok, uint32_t pos, uint32_t K, float 
         } else {
             uint32_t ld = e->t[b + 4].rows, nq = e->n_heads * e->head_dim, G = e->n_heads + 2 * e->n_kv;
             double sc = 1.0 / sqrt((double)e->head_dim);
-            mmr(e, b + 4, e->pf_xn, e->pf_a, n, 0);
+            norm_mm(e, W(e, b), 0, b + 4, e->pf_a, n);
             for (uint32_t r = 0; r < n; r++)
                 dispatch(e, e->k_qk_tq,
                          args(e, "pppppppuuufp", e->pf_a + (uint64_t)r * ld * 4, W(e, b + 2), W(e, b + 3), e->rope, kc, vc,
@@ -503,15 +520,20 @@ static int spec_verify(Engine* e, uint32_t tok, uint32_t pos, uint32_t K, float 
             dispatch(e, e->k_sigr, args(e, "ppuuu", e->pf_h, gate, nq, ld, n), (n * nq + 255) / 256, 256);
             mmr(e, b + 5, e->pf_h, e->pf_x, n, 1);
         }
-        dispatch(e, e->k_rmsr, args(e, "pppuf", e->pf_x, W(e, b + 1), e->pf_xn, H, (double)e->eps), n, 256);
-        mmr(e, mlp, e->pf_xn, e->pf_a, n, 0);
-        dispatch(e, e->k_silur, args(e, "ppuu", e->pf_a, e->pf_h, e->inter, n), (n * e->inter + 255) / 256, 256);
-        mmr(e, mlp + 1, e->pf_h, e->pf_x, n, 1);
+        norm_mm(e, W(e, b + 1), 0, mlp, e->pf_a, n);
+        const Tensor* td = &e->t[mlp + 1];
+        if (s->k_silux8 && (td->fmt == 6 || td->fmt == 8) && td->cols == e->inter) {
+            dispatch(e, s->k_silux8, args(e, "pppppuu", e->pf_a, (uint64_t)0, e->x8, e->dx8, e->init8, e->inter, n),
+                     (n * e->inter / 32 + 7) / 8, 256);
+            swar_mm_x8(e, mlp + 1, e->pf_x, n, 1, 0);
+        } else {
+            dispatch(e, e->k_silur, args(e, "ppuu", e->pf_a, e->pf_h, e->inter, n), (n * e->inter + 255) / 256, 256);
+            mmr(e, mlp + 1, e->pf_h, e->pf_x, n, 1);
+        }
     }
     // final norm of every row (the head's h), logits of every row, acceptance
-    dispatch(e, e->k_rmsr, args(e, "pppuf", e->pf_x, W(e, 1), s->Hc + rowb, H, (double)e->eps), n, 256);
+    norm_mm(e, W(e, 1), s->Hc + rowb, e->head_idx, s->L, n);
     uint32_t npad = e->t[e->head_idx].rows;
-    swar_mm(e, e->head_idx, s->Hc + rowb, s->L, n, 0, 0);
     double min_gap = inv_temp > 0.0f ? 2.9957 / inv_temp : 0.0;
     dispatch(e, s->k_amax, args(e, "puupuupp", s->L, npad, e->vocab, s->Q, s->nd, s->nd, s->st, s->acc), SPEC_ACC_G, 256);
     dispatch(e, s->k_asum, args(e, "puupuuffpp", s->L, npad, e->vocab, s->Q, s->nd, s->nd, (double)inv_temp, min_gap,
