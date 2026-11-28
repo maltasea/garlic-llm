@@ -27,7 +27,7 @@ if "--4b" in sys.argv:
     TITLE, VERSION, TITLE_ID, SUFFIX = "Garlic LLM 4B", "1.17", "PSAI00002", "02"
     REMOTE = "/data/pkg/Garlic-LLM-4B.pkg"
 elif CLEF:
-    TITLE, VERSION, TITLE_ID, SUFFIX = "Garlic Clef", "1.03", "PSAI00003", "03"
+    TITLE, VERSION, TITLE_ID, SUFFIX = "Garlic Clef", "1.06", "PSAI00003", "03"
     REMOTE = "/data/pkg/Garlic-Clef.pkg"
 else:
     TITLE, VERSION, TITLE_ID, SUFFIX = "Garlic LLM", "1.32", "PSAI00001", "01"

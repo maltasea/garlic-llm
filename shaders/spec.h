@@ -207,6 +207,11 @@ SWAR_SET(1)
 SWAR_SET(2)
 SWAR_SET(3)
 SWAR_SET(4)
+// More tokens per read of the weights (the batched prompt: 16, 8, then up to 4 at a time). part[] is WAVES * N * 512
+// bytes, at most 32 KiB: WAVES * N <= 64; no split-K (yp holds 4 tokens).
+SWAR_MVS(swar_mv8_w4, 8, 4, 1)
+SWAR_MVS(swar_mv8_w8, 8, 8, 1)
+SWAR_MVS(swar_mv16_w4, 16, 4, 1)
 
 // The same with 3-bit weights ("q3s", pc/convert_9b_q4s.py to_q3s: the app's q3i values and scales, laid out again):
 // q in 0..7, w = (q - 4) d. Tiles of 128 rows, lane l = rows A = l and B = 64 + l; per tile and block of 32 columns,

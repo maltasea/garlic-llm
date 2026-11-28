@@ -435,7 +435,7 @@ void spec_prof_log(void) {
     if (!prof_passes) return;
     double all = prof_end;
     for (uint32_t j = 0; j < prof_nt; j++) all += prof_tab[j].s;
-    say("prof: %u verify passes, %.2f ms each (the end flush %.3f)", prof_passes, all * 1e3 / prof_passes,
+    say("prof: %u passes, %.2f ms each (the end flush %.3f)", prof_passes, all * 1e3 / prof_passes,
         prof_end * 1e3 / prof_passes);
     for (uint32_t j = 0; j < prof_nt; j++)
         say("prof: %-24s %6u groups %7.3f ms per pass, %5.1f dispatches, %.4f ms each", prof_tab[j].k->name, prof_tab[j].g,

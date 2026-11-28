@@ -7,6 +7,9 @@
 #include <string.h>
 #include <dirent.h>
 #include <math.h>
+#ifdef __SSE4_1__
+#include <smmintrin.h>
+#endif
 #include <fcntl.h>
 #include <unistd.h>
 #include <orbis/Net.h>
@@ -1440,9 +1443,43 @@ static void clef_req_free(ClefReq* r) {
 static Clef clef;
 static char clef_model[64];
 
+// GPU memory is write-combined: the CPU reads it fast only with streaming loads, so each row once, into memory it caches
+static void wc_copy(void* dst, const void* src, size_t n) {
+#ifdef __SSE4_1__
+    if (!((uintptr_t)dst & 15) && !((uintptr_t)src & 15)) {
+        __m128i* d = dst;
+        __m128i* s = (__m128i*)(uintptr_t)src;
+        size_t k = n / 64;
+        for (size_t i = 0; i < k; i++, d += 4, s += 4) {
+            __m128i a = _mm_stream_load_si128(s), b = _mm_stream_load_si128(s + 1);
+            __m128i c = _mm_stream_load_si128(s + 2), e = _mm_stream_load_si128(s + 3);
+            _mm_store_si128(d, a), _mm_store_si128(d + 1, b), _mm_store_si128(d + 2, c), _mm_store_si128(d + 3, e);
+        }
+        memcpy(d, s, n - k * 64);
+        return;
+    }
+#endif
+    memcpy(dst, src, n);
+}
+
 static void clef_rows_cb(void* user, const float* x, const float* y, int n, int pos0) {
+    static float* buf;
+    static size_t cap;
     Clef* c = user;
-    clef_rows(c, x, c->msum ? y : NULL, n, pos0);   // (a head loaded again after server_clef_init: on the CPU)
+    if (!c->msum) y = NULL;   // (a head loaded again after server_clef_init: the projection on the CPU)
+    size_t nx = (size_t)n * c->hidden, ny = y ? (size_t)n * c->width : 0;
+    if (nx + ny > cap) {
+        free(buf);
+        buf = malloc(sizeof(float) * (nx + ny));
+        cap = buf ? nx + ny : 0;
+    }
+    if (!buf) {
+        clef_rows(c, x, y, n, pos0);
+        return;
+    }
+    wc_copy(buf, x, sizeof(float) * nx);
+    if (y) wc_copy(buf + nx, y, sizeof(float) * ny);
+    clef_rows(c, buf, y ? buf + nx : NULL, n, pos0);
 }
 
 int server_clef_init(ServerConfig* cfg, const char* id) {
@@ -1515,6 +1552,7 @@ static void clef_systemone(ServerConfig* cfg, int fd, const char* body, size_t l
         snprintf(clef_model, sizeof(clef_model), "%s", cfg->model);
     }
     Engine* e = cfg->eng;
+    tune(e);   // (/data/garlic_prof.txt: the prompt's time per kernel in the log)
     double t0 = now_s();
     int window = (int)(CLEF_MAX_TOKENS < e->ctx_limit ? CLEF_MAX_TOKENS : e->ctx_limit);
     uint32_t* ids = malloc(sizeof(uint32_t) * ((size_t)window * 2 + 16));
@@ -1678,8 +1716,11 @@ static void clef_systemone(ServerConfig* cfg, int fd, const char* body, size_t l
         }
         buf_printf(&b, "},\"usage\":{\"input_tokens\":%d,\"output_tokens\":0}}", n);
         reply_json(fd, 200, &b);
-        say("server: systemone (clef): %d questions, %d tokens in %.2f s (backbone %.2f, head %.2f)", r.n, n,
-            t2 - t0, t1 - t0, t2 - t1);
+        say("server: systemone (clef): %d questions, %d tokens in %.2f s (backbone %.2f, of it GPU %.2f; head %.2f)",
+            r.n, n, t2 - t0, t1 - t0, e->pf_seconds, t2 - t1);
+#ifdef GARLIC_SPEC
+        if (e->prof_on) spec_prof_log();
+#endif
     } else {
         say("server: systemone: %s", e->error);
         reply_error(fd, 500, "server_error", e->error[0] ? e->error : "out of memory");

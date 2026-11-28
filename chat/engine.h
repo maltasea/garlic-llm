@@ -109,13 +109,13 @@ typedef struct {
     const GpuKernel *k_mv8, *k_mm8r;             // (k_mm8r: the batched prompt's product, mm_q8_rows)
     uint64_t bsum;                               // block sums of the current matrix-vector input
     // SWAR int4 x int8 products ("q4s", fmt 6; shaders/spec.h): the activations in int8 per block of 32 (x8, dx,
-    // init) for up to PF_ROWS rows, the split-K partial sums, and per matrix shape and number of tokens (1..4) the
+    // init) for up to PF_ROWS rows, the split-K partial sums, and per matrix shape and number of tokens (SWAR_NS) the
     // fastest kernel variant (swar_tune at start-up)
     int swar;
-    const GpuKernel *k_qx8, *k_sumsplit, *k_swar[4][5], *k_swar3[4][5];   // q4s (fmt 6), q3s (fmt 8)
+    const GpuKernel *k_qx8, *k_sumsplit, *k_swar[6][5], *k_swar3[6][5];   // q4s (fmt 6), q3s (fmt 8); [SWAR_NS index][variant]
     uint64_t x8, dx8, init8, yp;
     uint64_t yp_rows;                            // the largest rows x 4 tokens x 4 parts the partial sums take
-    struct { uint32_t rows, cols, fmt; uint8_t v[4]; } swar_tab[24];
+    struct { uint32_t rows, cols, fmt; uint8_t v[6]; float ms[6]; } swar_tab[24];   // ms: the pick's time
     int swar_n;
     uint32_t init_state[256];
     uint64_t tsc_freq;

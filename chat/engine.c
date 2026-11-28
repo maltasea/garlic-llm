@@ -52,6 +52,9 @@
 void say(const char* fmt, ...);   // main.c
 static void mm_tune(Engine* e);   // (after engine_run)
 static void swar_tune(Engine* e);
+static const uint32_t SWAR_NS[6] = {1, 2, 3, 4, 8, 16};   // the token counts of the SWAR products (shaders/spec.h)
+static uint32_t swar_class(uint32_t c) { return c <= 4 ? c - 1 : c == 8 ? 4 : 5; }
+#define SWAR_OFF 255   // swar_tab: no right kernel for that token count
 static uint64_t pf_a_floats, pf_h_floats;   // sizes of the batched prompt's buffers (swar_tune uses them)
 #ifdef GARLIC_SPEC
 // speculative decoding with the MTP head (engine_spec.inc, at the end)
@@ -252,13 +255,14 @@ static int load_kernels(Engine* e, const char* dir) {
         e->k_qx8 = kernel(e, "quant_x8");
         e->k_sumsplit = kernel(e, "sum_split");
         if (!e->k_qx8 || !e->k_sumsplit) return -1;
-        for (int n = 0; n < 4; n++)
+        for (int n = 0; n < 6; n++)
             for (int v = 0; v < 5; v++) {
                 char nm[32];
-                snprintf(nm, sizeof(nm), "swar_mv%d_%s", n + 1, var[v]);
-                if (!(e->k_swar[n][v] = kernel(e, nm))) return -1;
-                snprintf(nm, sizeof(nm), "swar3_mv%d_%s", n + 1, var[v]);
-                e->k_swar3[n][v] = kernel(e, nm);   // (q3s: only needed if the model has such matrices)
+                snprintf(nm, sizeof(nm), "swar_mv%u_%s", SWAR_NS[n], var[v]);
+                e->k_swar[n][v] = kernel(e, nm);
+                if (n < 4 && !e->k_swar[n][v]) return -1;   // (8 and 16 tokens: the variants spec.h has, if any)
+                snprintf(nm, sizeof(nm), "swar3_mv%u_%s", SWAR_NS[n], var[v]);
+                e->k_swar3[n][v] = n < 4 ? kernel(e, nm) : NULL;   // (q3s: only needed if the model has such matrices)
             }
         e->error[0] = 0;
     }
@@ -869,19 +873,29 @@ static const uint32_t swar_waves[5] = {4, 8, 16, 8, 8}, swar_split[5] = {1, 1, 1
 int swar_fixed = -1;   // (tests: >= 0 forces one variant for every shape and token count, so n tokens sum like 1)
 
 static int swar_variant(Engine* e, const Tensor* t, uint32_t n) {
-    if (swar_fixed >= 0) return swar_fixed;
+    if (swar_fixed >= 0) return n > 4 ? SWAR_OFF : swar_fixed;
     for (int i = 0; i < e->swar_n; i++)
         if (e->swar_tab[i].rows == t->rows && e->swar_tab[i].cols == t->cols && e->swar_tab[i].fmt == t->fmt)
-            return e->swar_tab[i].v[n - 1];
+            return e->swar_tab[i].v[swar_class(n)];
+    if (n > 4) return SWAR_OFF;   // (8, 16 tokens: only once swar_tune found them right)
     return t->rows >= 16384 ? 0 : 1;   // (before swar_tune: w4 for tall matrices, else w8)
+}
+
+// swar_tune's time for this shape and token count (SWAR_NS index), 1e9 when not timed or off
+static float swar_cost(const Engine* e, const Tensor* t, uint32_t ci) {
+    for (int i = 0; i < e->swar_n; i++)
+        if (e->swar_tab[i].rows == t->rows && e->swar_tab[i].cols == t->cols && e->swar_tab[i].fmt == t->fmt)
+            return e->swar_tab[i].v[ci] == SWAR_OFF || e->swar_tab[i].ms[ci] <= 0 ? 1e9f : e->swar_tab[i].ms[ci];
+    return 1e9f;
 }
 
 static void swar_chunk(Engine* e, const Tensor* t, uint64_t w, int v, uint32_t c, uint32_t t0, uint64_t Y,
                        uint32_t acc, uint64_t gate) {
-    uint32_t nb = t->cols / 32, S = swar_split[v];
-    if (S > 1 && t->rows > e->yp_rows) S = 1, v = 1;
+    uint32_t nb = t->cols / 32, S = swar_split[v], k = swar_class(c);
+    if (S > 1 && (t->rows > e->yp_rows || c > 4)) S = 1, v = 1;
+    if (!(t->fmt == 8 ? e->k_swar3 : e->k_swar)[k][v]) v = 0, S = 1;
     uint64_t y = Y + (uint64_t)t0 * t->rows * 4;
-    dispatch(e, (t->fmt == 8 ? e->k_swar3 : e->k_swar)[c - 1][v],
+    dispatch(e, (t->fmt == 8 ? e->k_swar3 : e->k_swar)[k][v],
              args(e, "ppppppuuup", w, w + t->scales, e->x8 + (uint64_t)t0 * t->cols * 4, e->dx8 + (uint64_t)t0 * nb * 4,
                   e->init8 + (uint64_t)t0 * nb * 4, S > 1 ? e->yp : y, t->cols, t->rows, acc, gate),
              t->rows / 128 * S, 64 * swar_waves[v]);
@@ -893,8 +907,11 @@ static void swar_chunk(Engine* e, const Tensor* t, uint64_t w, int v, uint32_t c
 static void swar_mm_x8(Engine* e, uint32_t idx, uint64_t Y, uint32_t n, uint32_t acc, uint64_t gate) {
     const Tensor* t = &e->t[idx];
     uint64_t w = W(e, idx);
-    for (uint32_t t0 = 0; t0 < n; t0 += 4) {
-        uint32_t c = n - t0 < 4 ? n - t0 : 4;
+    for (uint32_t t0 = 0, c; t0 < n; t0 += c) {   // up to 4 tokens at a time, or 8 / 16 (q4s; swar_tune)
+        uint32_t left = n - t0, q3 = t->fmt == 8;
+        c = left < 4 ? left : 4;
+        for (uint32_t ci = 4; !q3 && ci < 6; ci++)   // (8 or 16 where swar_tune timed them cheaper per token)
+            if (left >= SWAR_NS[ci] && swar_cost(e, t, ci) * c < swar_cost(e, t, swar_class(c)) * SWAR_NS[ci]) c = SWAR_NS[ci];
         swar_chunk(e, t, w, swar_variant(e, t, c), c, t0, Y, acc, gate);
     }
 }
@@ -1338,6 +1355,10 @@ int engine_state_copy(Engine* e, uint64_t buf, int save) {
     return submit(e);
 }
 
+#ifdef GARLIC_SPEC
+static void prof_add(Engine* e);   // (engine_spec.inc)
+#endif
+
 int engine_run(Engine* e, const uint32_t* tokens, int n, int pos0, float temperature, uint32_t seed, uint32_t* next) {
     if (pos0 + n > (int)e->max_seq || pos0 + n > (int)e->ctx_limit) {
         fail(e, "context full (%d tokens)", pos0 + n);
@@ -1381,6 +1402,9 @@ int engine_run(Engine* e, const uint32_t* tokens, int n, int pos0, float tempera
                 }
             if (submit_wait(e)) return -1;
             gpu += e->last_gpu_seconds;
+#ifdef GARLIC_SPEC
+            if (e->prof_on && e->rows_fn) prof_add(e);   // (Clef's prompt: per kernel, spec_prof_log)
+#endif
             if (e->rows_fn)
                 e->rows_fn(e->rows_user, (const float*)(uintptr_t)e->pf_xn,
                            e->rows_mat ? (const float*)(uintptr_t)e->pf_a : NULL, k, pos0 + i0);
@@ -1489,27 +1513,39 @@ static void swar_tune_shape(Engine* e, const Tensor* shape, uint64_t w) {
         if (e->swar_tab[i].rows == t.rows && e->swar_tab[i].cols == t.cols && e->swar_tab[i].fmt == t.fmt) return;
     if (e->swar_n >= (int)(sizeof(e->swar_tab) / sizeof(e->swar_tab[0])) || !e->pf_h || !e->pf_a) return;
     if ((uint64_t)4 * t.cols > pf_h_floats) return;
+    uint32_t most = (uint64_t)16 * t.cols <= pf_h_floats ? 16 : (uint64_t)8 * t.cols <= pf_h_floats ? 8 : 4;
     if (t.fmt == 8 && !e->k_swar3[0][0]) return;
     int ent = e->swar_n++;
     e->swar_tab[ent].rows = t.rows, e->swar_tab[ent].cols = t.cols, e->swar_tab[ent].fmt = t.fmt;
-    while ((uint64_t)4 * t.rows > pf_a_floats) t.rows = (t.rows / 2) & ~127u;   // (timed on the first rows)
+    e->swar_tab[ent].v[4] = e->swar_tab[ent].v[5] = SWAR_OFF;
+    while ((uint64_t)most * t.rows > pf_a_floats) t.rows = (t.rows / 2) & ~127u;   // (timed on the first rows)
     float* X = (float*)(uintptr_t)e->pf_h;
-    for (uint32_t k = 0; k < 4 * t.cols; k++) X[k] = (float)(((k * 2654435761u) >> 16) & 1023) / 512.0f - 1.0f;
+    for (uint32_t k = 0; k < most * t.cols; k++) X[k] = (float)(((k * 2654435761u) >> 16) & 1023) / 512.0f - 1.0f;
     __asm__ volatile("sfence" ::: "memory");
-    char line[400];
+    char line[800];
     int o = snprintf(line, sizeof(line), "swar tune %s %ux%u%s:", t.fmt == 8 ? "q3s" : "q4s", e->swar_tab[ent].rows, t.cols,
                      t.rows != e->swar_tab[ent].rows ? " (timed on the first rows)" : "");
-    for (uint32_t n = 1; n <= 4; n++) {
+    for (uint32_t ci = 0; ci < 6 && SWAR_NS[ci] <= most; ci++) {
+        uint32_t n = SWAR_NS[ci];
         static float ref[2048];
         volatile float* Y = (volatile float*)(uintptr_t)e->pf_a;
         uint64_t ny = (uint64_t)n * t.rows, stride = ny / 2048 + 1;
         double best = 1e9;
         uint32_t nsamp = 0;
-        e->swar_tab[ent].v[n - 1] = 1;
+        if (!(t.fmt == 8 ? e->k_swar3 : e->k_swar)[ci][0]) break;
+        e->swar_tab[ent].v[ci] = ci < 4 ? 1 : SWAR_OFF;
+        if (ci >= 4) {   // 8, 16 tokens: checked against the 4-token kernels, 4 at a time
+            begin(e);
+            dispatch(e, e->k_qx8, args(e, "ppppup", e->pf_h, e->x8, e->dx8, e->init8, n * (t.cols / 32), (uint64_t)0),
+                     (n * (t.cols / 32) + 255) / 256, 256);
+            for (uint32_t t0 = 0; t0 < n; t0 += 4) swar_chunk(e, &t, w, 0, 4, t0, e->pf_a, 0, 0);
+            if (submit(e)) return;
+            for (uint64_t y = 0; y < ny && nsamp < 2048; y += stride) ref[nsamp++] = Y[y];
+        }
         o += snprintf(line + o, sizeof(line) - o, " n=%u", n);
         for (int v = 0; v < 5; v++) {
             if (swar_split[v] > 1 && t.rows > e->yp_rows) continue;
-            if (!(t.fmt == 8 ? e->k_swar3 : e->k_swar)[n - 1][v]) continue;   // (q3s has no 16-wave variant)
+            if (!(t.fmt == 8 ? e->k_swar3 : e->k_swar)[ci][v]) continue;   // (q3s has no 16-wave variant; 8, 16: a few)
             begin(e);
             dispatch(e, e->k_qx8, args(e, "ppppup", e->pf_h, e->x8, e->dx8, e->init8, n * (t.cols / 32), (uint64_t)0),
                      (n * (t.cols / 32) + 255) / 256, 256);
@@ -1520,17 +1556,19 @@ static void swar_tune_shape(Engine* e, const Tensor* shape, uint64_t w) {
             uint32_t c = 0;
             for (uint64_t y = 0; y < ny && c < 2048; y += stride, c++) {
                 float a = Y[y];
-                if (v == 0) ref[c] = a;
+                if (v == 0 && ci < 4) ref[c] = a;
                 float d = a - ref[c] < 0 ? ref[c] - a : a - ref[c], r = ref[c] < 0 ? -ref[c] : ref[c];
                 if (!(d <= md)) md = d;
                 if (r > mx) mx = r;
             }
-            if (v == 0) nsamp = c;
+            if (v == 0 && ci < 4) nsamp = c;
             int ok = c == nsamp && md <= 1e-4f * (mx > 0 ? mx : 1);
             o += snprintf(line + o, sizeof(line) - o, " %s %.3f%s", names[v], dt * 1e3, ok ? "" : " WRONG");
-            if (ok && dt < best) best = dt, e->swar_tab[ent].v[n - 1] = (uint8_t)v;
+            if (ok && dt < best) best = dt, e->swar_tab[ent].v[ci] = (uint8_t)v;
         }
-        o += snprintf(line + o, sizeof(line) - o, " -> %s;", names[e->swar_tab[ent].v[n - 1]]);
+        e->swar_tab[ent].ms[ci] = (float)(best * 1e3);
+        uint8_t pick = e->swar_tab[ent].v[ci];
+        o += snprintf(line + o, sizeof(line) - o, " -> %s;", pick == SWAR_OFF ? "off" : names[pick]);
     }
     say("%s", line);
 }
