@@ -796,6 +796,43 @@ static uint64_t W(Engine* e, uint32_t idx) { return (uint64_t)(uintptr_t)e->mode
 
 uint32_t engine_token_of(const Engine* e, uint32_t row) { return e->ids && row < e->vocab ? e->ids[row] : row; }
 
+static float half_float(uint32_t h) {   // fp16 -> fp32 (normal numbers; the rest 0)
+    uint32_t ex = (h >> 10) & 31;
+    uint32_t f = ex ? ((h & 0x8000u) << 16) | ((ex + 112u) << 23) | ((h & 0x3FFu) << 13) : (h & 0x8000u) << 16;
+    float d;
+    memcpy(&d, &f, 4);
+    return d;
+}
+
+int engine_head_row(const Engine* e, uint32_t token, float* dst) {
+    int32_t r = engine_row_of(e, token);
+    const Tensor* t = &e->t[e->head_idx];
+    if (r < 0 || !e->head_idx) return -1;
+    const uint8_t* w = (const uint8_t*)(uintptr_t)e->model + t->off;
+    uint32_t cols = t->cols, nb = cols / 32;
+    if (t->fmt == 9) {   // q8: int8 rows, then fp16 scales per block of 32
+        const int8_t* q = (const int8_t*)w + (size_t)r * cols;
+        const uint16_t* d = (const uint16_t*)(w + t->scales) + (size_t)r * nb;
+        for (uint32_t k = 0; k < cols; k++) dst[k] = q[k] * half_float(d[k / 32]);
+        return 0;
+    }
+    if (t->fmt != 6) return -1;
+    // q4s (pc/q4.py to_q4s): tiles of 128 rows; per tile and block of 32 columns two halves of 4 words x 64 lanes,
+    // a word holding rows lane (low 16 bits) and lane + 64 (high), 4 nibbles each; the scales per tile, block, lane
+    uint32_t tile = r / 128, a = r % 128 / 64, lane = r % 64;
+    const uint32_t* words = (const uint32_t*)w;
+    const uint32_t* sc = (const uint32_t*)(w + t->scales);
+    for (uint32_t b = 0; b < nb; b++) {
+        size_t tb = (size_t)tile * nb + b;
+        float d = half_float(sc[tb * 64 + lane] >> (16 * a) & 0xFFFF);
+        for (uint32_t k = 0; k < 8; k++) {
+            uint32_t v = words[((tb * 2 + k / 4) * 64 + lane) * 4 + k % 4] >> (16 * a);
+            for (uint32_t i = 0; i < 4; i++) dst[b * 32 + k * 4 + i] = ((float)(v >> (4 * i) & 15) - 8.0f) * d;
+        }
+    }
+    return 0;
+}
+
 int32_t engine_row_of(const Engine* e, uint32_t token) {
     if (!e->ids) return token < e->vocab ? (int32_t)token : -1;
     for (uint32_t r = 0; r < e->vocab; r++)
@@ -1101,6 +1138,8 @@ static void prefill(Engine* e, uint64_t stage, const uint32_t* tokens, uint32_t 
         dispatch(e, e->k_silur, args(e, "ppuu", e->pf_a, e->pf_h, e->inter, n), (n * e->inter + 255) / 256, 256);
         mmr(e, mlp + 1, e->pf_h, e->pf_x, n, 1);
     }
+    if (e->rows_fn)   // every row's final norm, for rows_fn once the batch is done
+        dispatch(e, e->k_rmsr, args(e, "pppuf", e->pf_x, W(e, 1), e->pf_xn, H, (double)e->eps), n, 256);
     if (sample) {   // as step(): the last token's final norm, the logits and the pick
         uint64_t xl = e->pf_x + (uint64_t)(n - 1) * H * 4;
         dispatch(e, e->k_rmsnorm, args(e, "pppuf", xl, W(e, 1), e->xn, H, (double)e->eps), 1, 256);
@@ -1297,6 +1336,10 @@ int engine_run(Engine* e, const uint32_t* tokens, int n, int pos0, float tempera
 #ifdef GARLIC_SPEC
     if (spec_active(e)) batched = 1;   // (the MTP head needs the pairs of every position: engine_spec.inc)
 #endif
+    if (e->rows_fn && !batched) {
+        fail(e, "the rows of %d tokens: a prompt of at least 4 in batches", n);
+        return -1;
+    }
     if (batched) {   // the prompt in batches of PF_ROWS tokens, one submission each
         // two halves of staging: the CPU reads the next batch's embedding rows (from the disk when they are not
         // cached, about as long per row as the GPU takes for a token) while the GPU runs this batch. The first batch
@@ -1325,6 +1368,7 @@ int engine_run(Engine* e, const uint32_t* tokens, int n, int pos0, float tempera
                 }
             if (submit_wait(e)) return -1;
             gpu += e->last_gpu_seconds;
+            if (e->rows_fn) e->rows_fn(e->rows_user, (const float*)(uintptr_t)e->pf_xn, k, pos0 + i0);
         }
 #undef PF_SIZE
 #undef PF_FIRST

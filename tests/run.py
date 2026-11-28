@@ -409,7 +409,7 @@ def main():
     OUT.mkdir(parents=True, exist_ok=True)
     ref = json.loads(REF.read_text())
     done = [tokenizer(ref)]
-    build("host", [HERE / "host.c", CHAT / "server.c", CHAT / "tokenizer.c"], '-DMODELS_DIR="models"')
+    build("host", [HERE / "host.c", CHAT / "server.c", CHAT / "tokenizer.c", CHAT / "clef.c"], '-DMODELS_DIR="models"')
     done.append(f"server: {requests(ref, 'server')} checks, {requests(ref, 'server-mtp', SPEC='1')} on the MTP head's path")
     done.append(fuzz(count))
     print("; ".join(done))

@@ -74,7 +74,7 @@ class GGUFCheckpoint:
         import convert_gguf
         self.meta, self.t, self.mm = convert_gguf.gguf(path)
         self.tensor = convert_gguf.tensor
-        m, A = self.meta, "qwen35."
+        m = self.meta; A = m["general.architecture"] + "."   # qwen35, or clef (Clef-Flash: the same backbone)
         nl = m[A + "block_count"] - m.get(A + "nextn_predict_layers", 0)
         hd, nk, nv = m[A + "attention.key_length"], m[A + "ssm.group_count"], m[A + "ssm.time_step_rank"]
         self.config = dict(

@@ -13,6 +13,7 @@
 #include <orbis/NetCtl.h>
 #include <orbis/libkernel.h>
 
+#include "clef.h"
 #include "server.h"
 #include "ui.h"
 
@@ -189,7 +190,9 @@ static int builtin_exists(void) {
 }
 
 static int model_exists(const char* id) {
+#if !defined(GARLIC_CLEF)   // (Garlic Clef: MODEL_ID is a folder too)
     if (!strcmp(id, MODEL_ID)) return builtin_exists();
+#endif
     if (!*id || strlen(id) > 48 || strchr(id, '/') || id[0] == '.') return 0;
     char p[128];
     snprintf(p, sizeof(p), MODELS_DIR "/%s/model.idx", id);
@@ -995,7 +998,7 @@ static void decide_free(Decide* r) {
     free(r->q), free(r->state.p), free(r->model.p);
 }
 
-static void systemone(ServerConfig* cfg, int fd, const char* body, size_t len) {
+static void strands_systemone(ServerConfig* cfg, int fd, const char* body, size_t len) {
     Decide r = {{0}, {0}, calloc(DEC_MAXQ, sizeof(Question)), 0, 0, 0};
     Json j = {body, body + len, 0};
     char why[160] = "";
@@ -1141,6 +1144,552 @@ static void systemone(ServerConfig* cfg, int fd, const char* body, size_t len) {
     }
     free(b.p), free(hidden), free(ids);
     decide_free(&r);
+}
+
+// ---- decisions (Clef-Flash) ----------------------------------------------------------------------------------------
+// POST /v1/systemone for a model folder with a clef.bin (pc/convert_clef.py): the prompt of joint_schema_model.py
+// encode_record (the state, then every question with its options), once through the backbone; every position's
+// final-norm state goes to the joint schema head (clef.c), which gives each option its logit. The answers as
+// systemone_answer: noul, choice and score.
+
+#define CLEF_MAXQ 64          // questions per request
+#define CLEF_MAXO 64          // options per question
+#define CLEF_MAX_TOKENS 16384 // encode_record's max_length
+
+static const char CLEF_SYSTEM[] =
+    "Read the complete state and schema. Decide every field jointly. Each answer must be exactly one of that "
+    "field's allowed options.";
+
+// A JSON string as Python's json.dumps(ensure_ascii=False) writes it
+static void py_str(Buf* b, const char* s, size_t n) {
+    buf_put(b, "\"", 1);
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        const char* e = c == '"' ? "\\\"" : c == '\\' ? "\\\\" : c == '\n' ? "\\n" : c == '\r' ? "\\r" : c == '\t' ? "\\t"
+                      : c == 8 ? "\\b" : c == 12 ? "\\f" : NULL;
+        if (e) buf_puts(b, e);
+        else if (c < 0x20) buf_printf(b, "\\u%04x", c);
+        else buf_put(b, (const char*)&c, 1);
+    }
+    buf_put(b, "\"", 1);
+}
+
+// A JSON number as Python writes what json.loads made of it: integers as they are, floats as repr
+static void py_num(Buf* b, const char* s, size_t n) {
+    if (!memchr(s, '.', n) && !memchr(s, 'e', n) && !memchr(s, 'E', n)) {
+        buf_put(b, s, n);
+        return;
+    }
+    char t[64], o[64];
+    snprintf(t, sizeof(t), "%.*s", (int)n, s);
+    double v = strtod(t, NULL);
+    if (!isfinite(v)) {
+        buf_puts(b, v != v ? "NaN" : v > 0 ? "Infinity" : "-Infinity");
+        return;
+    }
+    int p = 1;
+    for (; p < 17; p++) {   // the shortest that reads back the same
+        snprintf(o, sizeof(o), "%.*e", p - 1, v);
+        if (strtod(o, NULL) == v) break;
+    }
+    snprintf(o, sizeof(o), "%.*e", p - 1, v);
+    int ex = atoi(strchr(o, 'e') + 1);
+    if (v != 0 && (ex < -4 || ex >= 16)) {   // 1.5e-05, 1e+16: mantissa without a lone ".0"
+        char* e = strchr(o, 'e');
+        buf_put(b, o, e - o);
+        buf_printf(b, "e%c%02d", ex < 0 ? '-' : '+', ex < 0 ? -ex : ex);
+        return;
+    }
+    snprintf(o, sizeof(o), "%.*f", p - 1 - ex > 0 ? p - 1 - ex : 0, v);
+    buf_puts(b, o);
+    if (!strchr(o, '.')) buf_puts(b, ".0");
+}
+
+typedef struct {
+    Buf key, val;
+} Pair;
+
+static int pair_cmp(const void* a, const void* b) {
+    const Pair *x = a, *y = b;
+    size_t n = x->key.n < y->key.n ? x->key.n : y->key.n;
+    int c = memcmp(x->key.p ? x->key.p : "", y->key.p ? y->key.p : "", n);
+    return c ? c : (x->key.n > y->key.n) - (x->key.n < y->key.n);
+}
+
+// The value at j as json.dumps(json.loads(it), ensure_ascii=False, separators=(",", ":"), sort_keys=True). 1 = ok
+static int j_canon(Json* j, Buf* out) {
+    int c = j_peek(j);
+    if (c == '"') {
+        Buf s = {0};
+        int ok = j_str(j, &s);
+        if (ok) py_str(out, s.p ? s.p : "", s.n);
+        free(s.p);
+        return ok;
+    }
+    if (c == '[') {
+        if (++j->depth > 64) return 0;
+        j->p++;
+        buf_puts(out, "[");
+        if (!j_eat(j, ']')) {
+            int first = 1;
+            do {
+                if (!first) buf_puts(out, ",");
+                first = 0;
+                if (!j_canon(j, out)) return 0;
+            } while (j_eat(j, ','));
+            if (!j_eat(j, ']')) return 0;
+        }
+        buf_puts(out, "]");
+        j->depth--;
+        return 1;
+    }
+    if (c == '{') {
+        if (++j->depth > 64) return 0;
+        j->p++;
+        Pair* kv = NULL;
+        int n = 0, cap = 0, ok = 1;
+        if (!j_eat(j, '}')) {
+            do {
+                if (n == cap) {
+                    Pair* p = realloc(kv, sizeof(Pair) * (cap = cap ? cap * 2 : 8));
+                    if (!p) {
+                        ok = 0;
+                        break;
+                    }
+                    kv = p;
+                }
+                kv[n] = (Pair){{0}, {0}};
+                ok = j_str(j, &kv[n].key) && j_eat(j, ':') && j_canon(j, &kv[n].val);
+                n++;
+            } while (ok && j_eat(j, ','));
+            ok = ok && j_eat(j, '}');
+        }
+        if (ok) {
+            qsort(kv, n, sizeof(Pair), pair_cmp);
+            buf_puts(out, "{");
+            for (int i = 0; i < n; i++) {
+                if (i && !pair_cmp(&kv[i - 1], &kv[i])) continue;   // (a key twice: json.loads keeps the last)
+                if (i) buf_puts(out, ",");
+                py_str(out, kv[i].key.p ? kv[i].key.p : "", kv[i].key.n);
+                buf_puts(out, ":");
+                int k = i;
+                while (k + 1 < n && !pair_cmp(&kv[k], &kv[k + 1])) k++;
+                buf_put(out, kv[k].val.p ? kv[k].val.p : "", kv[k].val.n);
+            }
+            buf_puts(out, "}");
+        }
+        for (int i = 0; i < n; i++) free(kv[i].key.p), free(kv[i].val.p);
+        free(kv);
+        j->depth--;
+        return ok;
+    }
+    const char* s = j->p;
+    if (!j_skip(j)) return 0;
+    if (c == 't' || c == 'f' || c == 'n') buf_put(out, s, j->p - s);
+    else py_num(out, s, j->p - s);
+    return 1;
+}
+
+// render(value): a string as it is, anything else as JSON
+static int j_render(Json* j, Buf* out) { return j_peek(j) == '"' ? j_str(j, out) : j_canon(j, out); }
+
+typedef struct {
+    Buf id, instr;            // instr: render(instructions), "" = none
+    int type;                 // 0 noul, 1 choice, 2 score, -1 neither
+    int has_crit, crit_kind;  // criteria: '{', '[' or another JSON value; has_crit: it is not empty / null / false
+    int n;                    // options, in the prompt's order
+    Buf key[CLEF_MAXO], desc[CLEF_MAXO];   // option id; its description as JSON ("" = None)
+    int given[CLEF_MAXO];     // choice: the criteria's order of each prompt option (the answer's order)
+    int too_many;
+    int span[2], opt[CLEF_MAXO][2];
+} ClefQ;
+
+typedef struct {
+    Buf model, state;
+    int has_model, has_state;
+    ClefQ* q;
+    int n, too_many, not_object;
+} ClefReq;
+
+static int clef_crit_field(Json* j, const char* key, void* user) {
+    ClefQ* q = user;
+    if (q->n == CLEF_MAXO) return q->too_many = 1, j_skip(j);
+    int i = q->n++;
+    buf_puts(&q->key[i], key);
+    if (j_peek(j) == 'n') return j_skip(j);   // null: no description
+    return j_canon(j, &q->desc[i]);
+}
+
+static int clef_question_field(Json* j, const char* key, void* user) {
+    ClefQ* q = user;
+    if (!strcmp(key, "type")) {
+        Buf t = {0};
+        if (j_peek(j) != '"') return j_skip(j);
+        if (!j_str(j, &t)) return 0;
+        q->type = !t.p ? -1 : !strcmp(t.p, "noul") ? 0 : !strcmp(t.p, "choice") ? 1 : !strcmp(t.p, "score") ? 2 : -1;
+        free(t.p);
+        return 1;
+    }
+    if (!strcmp(key, "instructions")) {
+        q->instr.n = 0;
+        if (j_peek(j) == 'n') return j_skip(j);
+        return j_render(j, &q->instr);
+    }
+    if (!strcmp(key, "criteria")) {
+        int c = j_peek(j);
+        q->crit_kind = c;
+        q->n = 0;
+        if (c == '{') {
+            if (!j_object(j, clef_crit_field, q)) return 0;
+            q->has_crit = q->n > 0;
+            return 1;
+        }
+        if (c == '[') {   // score: the levels 0, 1, ... described by the items
+            j->p++;
+            if (j_eat(j, ']')) return 1;
+            do {
+                if (q->n == CLEF_MAXO) {
+                    q->too_many = 1;
+                    if (!j_skip(j)) return 0;
+                    continue;
+                }
+                int i = q->n++;
+                buf_printf(&q->key[i], "%d", i);
+                if (j_peek(j) == 'n') {
+                    if (!j_skip(j)) return 0;
+                } else if (!j_canon(j, &q->desc[i]))
+                    return 0;
+            } while (j_eat(j, ','));
+            q->has_crit = q->n > 0;
+            return j_eat(j, ']');
+        }
+        const char* s = j->p;
+        if (!j_skip(j)) return 0;
+        q->has_crit = !(c == 'n' || c == 'f' || (c == '"' && j->p - s == 2) || (c == '0' && j->p - s == 1));
+        return 1;
+    }
+    return j_skip(j);
+}
+
+static int clef_questions_field(Json* j, const char* key, void* user) {
+    ClefReq* r = user;
+    if (r->n == CLEF_MAXQ) return r->too_many = 1, j_skip(j);
+    ClefQ* q = &r->q[r->n++];
+    buf_puts(&q->id, key);
+    q->type = -1;
+    if (j_peek(j) != '{') return r->not_object = 1, j_skip(j);
+    return j_object(j, clef_question_field, q);
+}
+
+static int clef_field(Json* j, const char* key, void* user) {
+    ClefReq* r = user;
+    if (!strcmp(key, "state")) return r->has_state = 1, r->state.n = 0, j_render(j, &r->state);
+    if (!strcmp(key, "model")) {
+        r->has_model = j_peek(j) == '"';
+        return r->has_model ? j_str(j, &r->model) : j_skip(j);
+    }
+    if (!strcmp(key, "questions")) {
+        if (j_peek(j) != '{') return j_skip(j);
+        return j_object(j, clef_questions_field, r);
+    }
+    return j_skip(j);
+}
+
+// question_options: noul true then false (the defaults, else the criteria's), choice by key, score by level
+static void clef_options(ClefQ* q) {
+    if (q->type == 0) {
+        static const char* def[2] = {"\"The proposition is true or the answer is yes.\"",
+                                     "\"The proposition is false or the answer is no.\""};
+        Buf key[2] = {{0}, {0}}, desc[2] = {{0}, {0}};
+        for (int o = 0; o < 2; o++) {
+            buf_puts(&key[o], o ? "false" : "true");
+            int k = -1;
+            for (int i = 0; q->crit_kind == '{' && i < q->n; i++)
+                if (q->key[i].p && !strcmp(q->key[i].p, key[o].p)) k = i;
+            if (k < 0) buf_puts(&desc[o], def[o]);
+            else if (q->desc[k].n) buf_put(&desc[o], q->desc[k].p, q->desc[k].n);
+        }
+        for (int i = 0; i < CLEF_MAXO; i++) free(q->key[i].p), free(q->desc[i].p), q->key[i] = q->desc[i] = (Buf){0};
+        q->key[0] = key[0], q->key[1] = key[1], q->desc[0] = desc[0], q->desc[1] = desc[1];
+        q->n = 2, q->too_many = 0;
+        return;
+    }
+    for (int i = 0; i < q->n; i++) q->given[i] = i;
+    if (q->type == 1)   // sorted by key (insertion sort: few options), keeping where each came from
+        for (int i = 1; i < q->n; i++)
+            for (int k = i; k > 0; k--) {
+                Pair a = {q->key[k - 1], {0}}, b = {q->key[k], {0}};
+                if (pair_cmp(&a, &b) <= 0) break;
+                Buf t = q->key[k];
+                q->key[k] = q->key[k - 1], q->key[k - 1] = t;
+                t = q->desc[k], q->desc[k] = q->desc[k - 1], q->desc[k - 1] = t;
+                int g = q->given[k];
+                q->given[k] = q->given[k - 1], q->given[k - 1] = g;
+            }
+}
+
+static void clef_req_free(ClefReq* r) {
+    for (int i = 0; r->q && i < r->n; i++) {
+        ClefQ* q = &r->q[i];
+        free(q->id.p), free(q->instr.p);
+        for (int k = 0; k < CLEF_MAXO; k++) free(q->key[k].p), free(q->desc[k].p);
+    }
+    free(r->q), free(r->model.p), free(r->state.p);
+}
+
+static Clef clef;
+static char clef_model[64];
+
+static void clef_rows_cb(void* user, const float* x, int n, int pos0) { clef_rows(user, x, n, pos0); }
+
+// Python's round(x, 4), as json.dumps writes the float
+static void num4(Buf* b, double x) {
+    char t[32];
+    snprintf(t, sizeof(t), "%.4f", x);
+    size_t n = strlen(t);
+    while (n > 1 && t[n - 1] == '0' && t[n - 2] != '.') n--;
+    if (!strcmp(t, "-0.0000")) snprintf(t, sizeof(t), "-0.0"), n = 4;
+    buf_put(b, t, n);
+}
+
+// appends the tokens of text (cfg->encode); the count, or -1 when they do not fit in max
+static int clef_text(ServerConfig* cfg, uint32_t* ids, int n, int max, const char* text) {
+    if (n < 0) return -1;
+    int m = cfg->encode(ids, n, max, text);
+    return m >= max && *text ? -1 : m;
+}
+
+static void clef_systemone(ServerConfig* cfg, int fd, const char* body, size_t len) {
+    ClefReq r = {{0}, {0}, 0, 0, calloc(CLEF_MAXQ, sizeof(ClefQ)), 0, 0, 0};
+    Json j = {body, body + len, 0};
+    char why[160] = "";
+    if (!r.q || !j_object(&j, clef_field, &r) || j_peek(&j) != -1) snprintf(why, sizeof(why), "the body is not valid JSON");
+    else if (!r.has_model || !r.has_state) snprintf(why, sizeof(why), "model and state are required");
+    else if (!r.n || r.not_object) snprintf(why, sizeof(why), "at least one question is required");
+    else if (r.too_many) snprintf(why, sizeof(why), "at most %d questions", CLEF_MAXQ);
+    for (int i = 0; !why[0] && i < r.n; i++) {
+        ClefQ* q = &r.q[i];
+        const char* name = q->id.p ? q->id.p : "";
+        if (q->type < 0) snprintf(why, sizeof(why), "%.60s: type must be noul, choice, or score", name);
+        else if (q->type && !q->has_crit) snprintf(why, sizeof(why), "%.60s: criteria must not be empty", name);
+        else if (q->type && q->crit_kind != (q->type == 1 ? '{' : '['))
+            snprintf(why, sizeof(why), "%.60s: criteria must be %s", name, q->type == 1 ? "an object" : "a list");
+        else if (q->too_many) snprintf(why, sizeof(why), "%.60s: at most %d options", name, CLEF_MAXO);
+        else clef_options(q);
+    }
+    if (why[0]) {
+        reply_error(fd, 400, "invalid_request_error", why);
+        clef_req_free(&r);
+        return;
+    }
+    if (clef.blob == NULL || strcmp(clef_model, cfg->model)) {
+        clef_free(&clef);
+        char p[160];
+        snprintf(p, sizeof(p), MODELS_DIR "/%s/clef.bin", cfg->model);
+        clef_model[0] = 0;
+        if (clef_load(&clef, p)) {
+            reply_error(fd, 500, "server_error", clef.error);
+            clef_req_free(&r);
+            return;
+        }
+        snprintf(clef_model, sizeof(clef_model), "%s", cfg->model);
+    }
+    Engine* e = cfg->eng;
+    double t0 = now_s();
+    int window = (int)(CLEF_MAX_TOKENS < e->ctx_limit ? CLEF_MAX_TOKENS : e->ctx_limit);
+    uint32_t* ids = malloc(sizeof(uint32_t) * ((size_t)window * 2 + 16));
+    uint32_t* schema = ids ? ids + window + 8 : NULL;
+    int ns = 0, np = 0;
+    Buf t = {0};
+    if (ids) ns = clef_text(cfg, schema, ns, window, "\n\nSCHEMA FIELDS:\n");
+    for (int i = 0; ids && ns >= 0 && i < r.n; i++) {   // the schema, its spans from its own start
+        ClefQ* q = &r.q[i];
+        t.n = 0;
+        buf_printf(&t, "\nFIELD %d\nID: ", i + 1);
+        buf_put(&t, q->id.p ? q->id.p : "", q->id.n);
+        buf_printf(&t, "\nTYPE: %s\nINSTRUCTION: ", q->type == 0 ? "noul" : q->type == 1 ? "choice" : "score");
+        ns = clef_text(cfg, schema, ns, window, t.p);
+        q->span[0] = ns;
+        ns = clef_text(cfg, schema, ns, window, q->instr.n ? q->instr.p : q->id.p ? q->id.p : "");
+        q->span[1] = ns;
+        ns = clef_text(cfg, schema, ns, window, "\nALLOWED OPTIONS:\n");
+        for (int o = 0; ns >= 0 && o < q->n; o++) {
+            t.n = 0;
+            buf_printf(&t, "OPTION %d: ", o + 1);
+            ns = clef_text(cfg, schema, ns, window, t.p);
+            q->opt[o][0] = ns;
+            t.n = 0;   // render(semantics), sorted keys: "description" < "option_id"
+            buf_puts(&t, "{");
+            if (q->desc[o].n) buf_puts(&t, "\"description\":"), buf_put(&t, q->desc[o].p, q->desc[o].n), buf_puts(&t, ",");
+            buf_puts(&t, "\"option_id\":");
+            py_str(&t, q->key[o].p ? q->key[o].p : "", q->key[o].n);
+            buf_puts(&t, "}");
+            ns = clef_text(cfg, schema, ns, window, t.p);
+            q->opt[o][1] = ns;
+            ns = clef_text(cfg, schema, ns, window, "\n");
+        }
+        ns = clef_text(cfg, schema, ns, window, "END FIELD\n");
+    }
+    // the prefix, the state (cut to what fits), the schema, the suffix
+    if (ids && ns >= 0) {
+        ids[np++] = cfg->im_start;
+        np = clef_text(cfg, ids, np, window, "system\n");
+        np = clef_text(cfg, ids, np, window, CLEF_SYSTEM);
+        if (np >= 0 && np + 2 < window) ids[np++] = cfg->im_end;
+        np = clef_text(cfg, ids, np, window, "\n");
+        if (np >= 0 && np + 2 < window) ids[np++] = cfg->im_start;
+        np = clef_text(cfg, ids, np, window, "user\nSTATE:\n");
+    }
+    uint32_t suffix[64];
+    int nx = 0;
+    if (ids && ns >= 0 && np >= 0) {
+        nx = clef_text(cfg, suffix, nx, 48, "\n");
+        if (nx >= 0) suffix[nx++] = cfg->im_end;
+        nx = clef_text(cfg, suffix, nx, 48, "\n");
+        if (nx >= 0) suffix[nx++] = cfg->im_start;
+        nx = clef_text(cfg, suffix, nx, 48, "assistant\n");
+        if (nx >= 0) suffix[nx++] = cfg->think;
+        nx = clef_text(cfg, suffix, nx, 48, "\n\n");
+        if (nx >= 0) suffix[nx++] = cfg->think_end;
+        nx = clef_text(cfg, suffix, nx, 48, "\n\nJOINT SCHEMA DECISIONS:");
+    }
+    int fixed = np + ns + nx, n = 0;
+    if (!ids || ns < 0 || np < 0 || nx < 0 || fixed > window) {
+        snprintf(why, sizeof(why), ids ? "the schema needs more than the %d tokens there are" : "out of memory", window);
+        reply_error(fd, ids ? 400 : 500, ids ? "invalid_request_error" : "server_error", why);
+        free(ids), free(t.p);
+        clef_req_free(&r);
+        return;
+    }
+    // the state: its tokens, at most what is left (the end of a long one goes)
+    int room = window - fixed, st = cfg->encode(ids, np, np + room, r.state.p ? r.state.p : "");
+    int off = st;   // the schema's first position
+    memmove(ids + off, schema, sizeof(uint32_t) * ns);
+    memcpy(ids + off + ns, suffix, sizeof(uint32_t) * nx);
+    n = off + ns + nx;
+    ClefQuestion* cq = calloc(r.n, sizeof(ClefQuestion));
+    float* lex = NULL;
+    float* logit = NULL;
+    int no = 0;
+    for (int i = 0; i < r.n; i++) no += r.q[i].n;
+    if (cq) lex = calloc((size_t)no * clef.hidden + clef.hidden, sizeof(float)), logit = calloc(no, sizeof(float));
+    int failed = !cq || !lex || !logit;
+    float* row = lex ? lex + (size_t)no * clef.hidden : NULL;
+    for (int i = 0, o = 0; !failed && i < r.n; o += r.q[i].n, i++) {
+        ClefQ* q = &r.q[i];
+        q->span[0] += off, q->span[1] += off;
+        cq[i].type = q->type, cq[i].span[0] = q->span[0], cq[i].span[1] = q->span[1], cq[i].n = q->n;
+        cq[i].opt = q->opt, cq[i].lex = lex + (size_t)o * clef.hidden, cq[i].logit = logit + o;
+        for (int k = 0; k < q->n; k++) {   // the mean of the option's tokens' output embedding rows
+            q->opt[k][0] += off, q->opt[k][1] += off;
+            float* m = lex + (size_t)(o + k) * clef.hidden;
+            for (int p = q->opt[k][0]; p < q->opt[k][1]; p++) {
+                if (engine_head_row(e, ids[p], row)) {
+                    snprintf(e->error, sizeof(e->error), "no lm_head row for token %u", ids[p]);
+                    failed = 1;
+                    break;
+                }
+                for (uint32_t d = 0; d < clef.hidden; d++) m[d] += row[d];
+            }
+            float inv = 1.0f / (float)(q->opt[k][1] - q->opt[k][0]);
+            for (uint32_t d = 0; d < clef.hidden; d++) m[d] *= inv;
+        }
+    }
+    uint32_t next;
+    double t1 = 0, t2 = 0;
+    if (!failed && clef_begin(&clef, n, cq, r.n)) snprintf(e->error, sizeof(e->error), "%s", clef.error), failed = 1;
+    if (!failed) {
+        cached = snap_n = 0;   // (the chat's cache is overwritten)
+        engine_reset(e);
+        e->rows_fn = clef_rows_cb, e->rows_user = &clef;
+        failed = engine_run(e, ids, n, 0, 0.0f, 0, &next) != 0;
+        e->rows_fn = NULL, e->rows_user = NULL;
+        t1 = now_s();
+        if (!failed && clef_decide(&clef, cq, r.n)) snprintf(e->error, sizeof(e->error), "%s", clef.error), failed = 1;
+        t2 = now_s();
+    }
+    Buf b = {0};
+    if (!failed) {
+        buf_puts(&b, "{\"model\":");
+        json_str(&b, r.model.p ? r.model.p : "", r.model.n);
+        buf_puts(&b, ",\"answers\":{");
+        for (int i = 0; i < r.n; i++) {
+            ClefQ* q = &r.q[i];
+            double p[CLEF_MAXO], top = -1e300, sum = 0;
+            for (int k = 0; k < q->n; k++) top = cq[i].logit[k] > top ? cq[i].logit[k] : top;
+            for (int k = 0; k < q->n; k++) sum += p[k] = exp(cq[i].logit[k] - top);
+            for (int k = 0; k < q->n; k++) p[k] /= sum;
+            buf_puts(&b, i ? "," : "");
+            json_str(&b, q->id.p ? q->id.p : "", q->id.n);
+            if (q->type == 0) {
+                buf_puts(&b, ":{\"type\":\"noul\",\"noul\":"), num4(&b, p[0]), buf_puts(&b, "}");
+                continue;
+            }
+            int at[CLEF_MAXO];   // the criteria's order: at[g] = the prompt option given g-th
+            for (int k = 0; k < q->n; k++) at[q->given[k]] = k;
+            if (q->type == 1) {
+                int best = at[0];
+                for (int g = 1; g < q->n; g++)
+                    if (p[at[g]] > p[best]) best = at[g];
+                buf_puts(&b, ":{\"type\":\"choice\",\"choice\":");
+                json_str(&b, q->key[best].p ? q->key[best].p : "", q->key[best].n);
+                buf_puts(&b, ",\"confidence\":"), num4(&b, p[best]);
+            } else {
+                double score = 0, conf = 0;
+                for (int k = 0; k < q->n; k++) score += k * p[k], conf = p[k] > conf ? p[k] : conf;
+                buf_puts(&b, ":{\"type\":\"score\",\"score\":"), num4(&b, score);
+                buf_puts(&b, ",\"confidence\":"), num4(&b, conf);
+                buf_puts(&b, ",\"legend\":{");
+                for (int k = 0; k < q->n; k++) {
+                    buf_printf(&b, "%s\"%d\":", k ? "," : "", k);
+                    if (q->desc[k].n) buf_put(&b, q->desc[k].p, q->desc[k].n);
+                    else buf_puts(&b, "null");
+                }
+                buf_puts(&b, "}");
+            }
+            buf_puts(&b, ",\"probabilities\":{");
+            for (int g = 0; g < q->n; g++) {
+                int k = at[g];
+                buf_puts(&b, g ? "," : "");
+                json_str(&b, q->key[k].p ? q->key[k].p : "", q->key[k].n);
+                buf_puts(&b, ":"), num4(&b, p[k]);
+            }
+            buf_puts(&b, "}}");
+        }
+        buf_printf(&b, "},\"usage\":{\"input_tokens\":%d,\"output_tokens\":0}}", n);
+        reply_json(fd, 200, &b);
+        say("server: systemone (clef): %d questions, %d tokens in %.2f s (backbone %.2f, head %.2f)", r.n, n,
+            t2 - t0, t1 - t0, t2 - t1);
+    } else {
+        say("server: systemone: %s", e->error);
+        reply_error(fd, 500, "server_error", e->error[0] ? e->error : "out of memory");
+    }
+    free(b.p), free(t.p), free(ids), free(cq), free(lex), free(logit);
+    clef_req_free(&r);
+}
+
+static int model_field(Json* j, const char* key, void* user) {
+    return !strcmp(key, "model") && j_peek(j) == '"' ? j_str(j, user) : j_skip(j);
+}
+
+// The request's model first: a clef.bin in its folder answers as Clef, else the strands decider
+static void systemone(ServerConfig* cfg, int fd, const char* body, size_t len) {
+    Buf model = {0};
+    Json j = {body, body + len, 0};
+    if (!j_object(&j, model_field, &model)) {
+        free(model.p);
+        reply_error(fd, 400, "invalid_request_error", "the body is not valid JSON");
+        return;
+    }
+    int bad = switch_model(cfg, fd, model.p);
+    free(model.p);
+    if (bad) return;
+    char p[160];
+    snprintf(p, sizeof(p), MODELS_DIR "/%s/clef.bin", cfg->model);
+    int f = open(p, O_RDONLY);
+    if (f >= 0) close(f);
+    if (f >= 0) clef_systemone(cfg, fd, body, len);
+    else strands_systemone(cfg, fd, body, len);
 }
 
 // ---- embeddings ---------------------------------------------------------------------------------------------------

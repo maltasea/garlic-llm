@@ -120,6 +120,11 @@ typedef struct {
     uint32_t init_state[256];
     uint64_t tsc_freq;
     double last_gpu_seconds;
+    // Set around engine_run (Clef's head, server.c): each prompt batch's final-norm rows, n x hidden floats at x
+    // (pos0: the first one's position), as soon as the batch is done. The prompt then goes in batches (n >= 4), with
+    // no MTP head running (its prompt pass may use the same rows).
+    void (*rows_fn)(void* user, const float* x, int n, int pos0);
+    void* rows_user;
     char error[160];
 } Engine;
 
@@ -143,6 +148,8 @@ int engine_run(Engine* e, const uint32_t* tokens, int n, int pos0, float tempera
 // (-1 if that token is not in lm_head: it can be read but not written).
 uint32_t engine_token_of(const Engine* e, uint32_t row);
 int32_t engine_row_of(const Engine* e, uint32_t token);
+// The output embedding (lm_head) row of a token, dequantized into dst (hidden floats): q4s or q8. 0 = done
+int engine_head_row(const Engine* e, uint32_t token, float* dst);
 // Forget the conversation: clears the Gated DeltaNet states (the KV cache is simply overwritten from position 0).
 void engine_reset(Engine* e);
 // The Gated DeltaNet states saved to GPU memory at buf (engine_state_size bytes; save 1) or put back from it

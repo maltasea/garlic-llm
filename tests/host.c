@@ -144,6 +144,8 @@ int engine_run(Engine* e, const uint32_t* t, int n, int pos0, float temperature,
     return 0;
 }
 
+int engine_head_row(const Engine* e, uint32_t token, float* dst) { (void)e, (void)token, (void)dst; return -1; }
+
 int spec_active(const Engine* e) { (void)e; return spec; }
 
 int engine_spec_step(Engine* e, uint32_t t, int pos, float temperature, uint32_t seed, int max_new, uint32_t* out,
@@ -163,6 +165,7 @@ int engine_spec_step(Engine* e, uint32_t t, int pos, float temperature, uint32_t
 
 void spec_stats(const Engine* e, char* buf, int n) { (void)e, snprintf(buf, n, "spec: fake"); }
 void spec_stats_reset(void) {}
+void spec_prof_log(void) {}
 int spec_kmax(int k) { (void)k; return 2; }
 float spec_theta(float theta) { (void)theta; return 0.5f; }
 

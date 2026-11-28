@@ -6,7 +6,9 @@
 #include "engine.h"
 #include "tokenizer.h"
 
-#if defined(GARLIC_4B)
+#if defined(GARLIC_CLEF)
+#define MODEL_ID "clef-flash-artemis"   // Garlic Clef: its only model, the folder MODELS_DIR/MODEL_ID
+#elif defined(GARLIC_4B)
 #define MODEL_ID "qwen3.5-4b"           // the built-in model (the package's idx files)
 #else
 #define MODEL_ID "qwen3.5-9b"

@@ -26,7 +26,9 @@
 #define THINK_END 248069u
 #define MAX_REPLY 3000
 // One log per app (so that opening the other app does not lose this one's log), and the one before it
-#if defined(GARLIC_4B)
+#if defined(GARLIC_CLEF)
+#define LOG_NAME "/data/ps4ai_log_clef"
+#elif defined(GARLIC_4B)
 #define LOG_NAME "/data/ps4ai_log_4b"
 #else
 #define LOG_NAME "/data/ps4ai_log"
@@ -304,6 +306,9 @@ static void load_beside(ServerConfig* cfg) {
     second_id[0] = cfg->embed_model[0] = cfg->rerank_model[0] = 0;
     free(rr);
     rr = NULL;
+#if defined(GARLIC_CLEF)
+    return;   // (Garlic Clef: no second model; default.txt is Garlic LLM's)
+#endif
     load_one(cfg, 1);
     load_one(cfg, 2);
 }
@@ -393,8 +398,12 @@ static int load_model(ServerConfig* cfg, const char* id) {
     if (main_id[0] && !strcmp(id, main_id)) return use(cfg, 0), say("model: %s (loaded)", id), 0;
     if (second_id[0] && !strcmp(id, second_id)) return use(cfg, 1), say("model: %s (loaded)", id), 0;
     char dir[160];
+#if defined(GARLIC_CLEF)
+    snprintf(dir, sizeof(dir), MODELS_DIR "/%s", id);   // (no built-in model)
+#else
     if (strcmp(id, MODEL_ID)) snprintf(dir, sizeof(dir), MODELS_DIR "/%s", id);
     else snprintf(dir, sizeof(dir), "%s", ASSETS);
+#endif
     say("model: %s (%s)", id, dir);
     shown = -1;
     main_id[0] = second_id[0] = 0;   // (the second model is in the main one's block: loaded again after it)
@@ -413,8 +422,12 @@ static int load_model(ServerConfig* cfg, const char* id) {
     // the state snapshot of the server (+ the MTP head's carry, which engine_state_size counts once the head is in)
     main_snap = engine_alloc(&eng, engine_state_size(&eng) + eng.hidden * 4);
     char first[64];
+#if defined(GARLIC_CLEF)
+    eng.ctx_cap = 16384;   // (a decision prompt: encode_record's max_length)
+#else
     uint32_t cap;
     if (default_line(0, first, sizeof(first), &cap) && !strcmp(first, id)) eng.ctx_cap = cap;
+#endif
     if (engine_ctx(&eng, per_block, reserve)) return -1;
     say("language model ready; GPU memory used %u of %u MiB; context cache %s, %u tokens",
         (unsigned)(eng.next >> 20), (unsigned)(eng.mem_size >> 20), eng.tq ? "TurboQuant 4-bit" : "fp16",
@@ -477,7 +490,11 @@ int main(void) {
                         .encode = encode_into, .frame = server_frame, .load = load_or_back};
     cfg.user = &cfg;
     char id[64];
+#if defined(GARLIC_CLEF)
+    snprintf(id, sizeof(id), "%s", MODEL_ID);
+#else
     if (!default_line(0, id, sizeof(id), NULL)) snprintf(id, sizeof(id), "%s", MODEL_ID);   // the model of the last run
+#endif
     if (load_model(&cfg, id)) {
         say("model %s: %s", id, eng.error);
         if (!strcmp(id, MODEL_ID) || load_model(&cfg, MODEL_ID)) show_error(eng.error);

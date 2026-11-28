@@ -3,6 +3,7 @@ OpenAI-compatible API server on the console's LAN (chat/server.c).
 
 Run: python build_chat.py           -> build/chat/IV0000-PSAI00001_00-PS4LOCALAICHAT01.pkg ("Garlic LLM", Qwen3.5-9B)
      python build_chat.py --4b      -> "Garlic LLM 4B" (PSAI00002), a second app that installs next to the first
+     python build_chat.py --clef    -> "Garlic Clef" (PSAI00003): Clef-Flash alone (MODELS_DIR/clef-flash-artemis), /v1/systemone
      --upload                       -> also copies the package to the console (/data/pkg/), see PS4_IP in build.py
      --full                         -> the all-in-one package, with the weights inside: models/<file> goes to
                                        /app0/models, where the app looks first (chat/engine.c weights_locate)
@@ -21,9 +22,13 @@ import build as b
 ROOT = b.ROOT
 OUT = ROOT / "build" / "chat"
 PKGDIR = OUT / "pkg"
+CLEF = "--clef" in sys.argv
 if "--4b" in sys.argv:
     TITLE, VERSION, TITLE_ID, SUFFIX = "Garlic LLM 4B", "1.17", "PSAI00002", "02"
     REMOTE = "/data/pkg/Garlic-LLM-4B.pkg"
+elif CLEF:
+    TITLE, VERSION, TITLE_ID, SUFFIX = "Garlic Clef", "1.01", "PSAI00003", "03"
+    REMOTE = "/data/pkg/Garlic-Clef.pkg"
 else:
     TITLE, VERSION, TITLE_ID, SUFFIX = "Garlic LLM", "1.32", "PSAI00001", "01"
     REMOTE = "/data/pkg/Garlic-LLM.pkg"
@@ -43,7 +48,7 @@ def compile_all():
     objdir = OUT / "obj"
     shutil.rmtree(objdir, ignore_errors=True)
     objdir.mkdir(parents=True)
-    model = ["-DGARLIC_4B"] if "--4b" in sys.argv else []
+    model = ["-DGARLIC_4B"] if "--4b" in sys.argv else ["-DGARLIC_CLEF"] if CLEF else []
     jobs = [(src, objdir / (src.stem + ".o"), [*b.CFLAGS, *model]) for src in SOURCES]
     running = []
     for src, obj, flags in jobs:
@@ -85,7 +90,8 @@ def main():
     shutil.copytree(ROOT / "chat" / "assets", PKGDIR / "assets", ignore=shutil.ignore_patterns("__pycache__"))
     # the 9B: kernels.bin (chat_lab.cl), model.idx, mtp.idx; the 4B: model.idx (its kernels.bin is chat/assets')
     for f in (ROOT / "chat" / ("assets_4b" if "--4b" in sys.argv else "assets_9b")).iterdir():
-        shutil.copy(f, PKGDIR / "assets" / f.name)
+        if not CLEF or f.name == "kernels.bin":   # (Garlic Clef: its model is a folder, MODELS_DIR/clef-flash-artemis)
+            shutil.copy(f, PKGDIR / "assets" / f.name)
     if FULL:
         (PKGDIR / "models").mkdir()
         for name in FULL_MODELS:   # hard links: no second copy on the disk
