@@ -1440,7 +1440,27 @@ static void clef_req_free(ClefReq* r) {
 static Clef clef;
 static char clef_model[64];
 
-static void clef_rows_cb(void* user, const float* x, int n, int pos0) { clef_rows(user, x, n, pos0); }
+static void clef_rows_cb(void* user, const float* x, const float* y, int n, int pos0) {
+    Clef* c = user;
+    clef_rows(c, x, c->msum ? y : NULL, n, pos0);   // (a head loaded again after server_clef_init: on the CPU)
+}
+
+int server_clef_init(ServerConfig* cfg, const char* id) {
+    Engine* e = cfg->eng;
+    char p[160];
+    snprintf(p, sizeof(p), MODELS_DIR "/%s/clef.bin", id);
+    clef_free(&clef);
+    clef_model[0] = 0;
+    e->rows_mat = 0;
+    if (clef_load(&clef, p)) return say("clef: %s", clef.error), -1;
+    snprintf(clef_model, sizeof(clef_model), "%s", id);
+    uint64_t W = clef.width, D = clef.hidden, addr = engine_alloc(e, W * D + W * D / 16);
+    if (!addr || clef_memory_q8(&clef, (int8_t*)(uintptr_t)addr, (uint16_t*)(uintptr_t)(addr + W * D)))
+        return say("clef: no GPU memory for the memory projection"), -1;
+    e->rows_mat = engine_add_matrix(e, addr, (uint32_t)W, (uint32_t)D, W * D);
+    say("clef: head loaded, memory projection on the GPU (%s)", e->rows_mat ? "q8" : "no: on the CPU");
+    return e->rows_mat ? 0 : -1;
+}
 
 // Python's round(x, 4), as json.dumps writes the float
 static void num4(Buf* b, double x) {

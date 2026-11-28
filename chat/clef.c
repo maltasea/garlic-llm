@@ -254,7 +254,7 @@ int clef_load(Clef* c, const char* path) {
 }
 
 void clef_free(Clef* c) {
-    free(c->blob), free(c->evidence), free(c->layer), free(c->slot_of), free(c->acc), free(c->mem);
+    free(c->blob), free(c->evidence), free(c->layer), free(c->slot_of), free(c->acc), free(c->mem), free(c->msum);
     memset(c, 0, sizeof(*c));
 }
 
@@ -287,18 +287,74 @@ int clef_begin(Clef* c, int n_tokens, const ClefQuestion* q, int nq) {
     return 0;
 }
 
-void clef_rows(Clef* c, const float* x, int n, int pos0) {
+static uint16_t half(float f) {   // fp32 -> fp16, round to nearest (|f| < 65504; below 2^-14 to 0)
+    uint32_t x;
+    memcpy(&x, &f, 4);
+    uint32_t s = x >> 16 & 0x8000u, e = x >> 23 & 255;
+    if (e < 113) return (uint16_t)s;
+    uint32_t m = (x & 0x7FFFFFu) + 0x1000u;   // (a carry into the exponent is the right rounding)
+    return (uint16_t)(s | (((e - 112) << 10) + (m >> 13)));
+}
+
+int clef_memory_q8(Clef* c, int8_t* q, uint16_t* d) {
+    int D = c->hidden, W = c->width, nb = D / 32;
+    free(c->msum);
+    c->msum = malloc(sizeof(float) * 2 * W);
+    if (!c->msum) return -1;
+    c->mbias = c->msum + W;
+    for (int o = 0; o < W; o++) {
+        const uint16_t* w = c->memory.w + (size_t)o * D;
+        float* row = wrow;
+        double sum = 0, bias = 0;
+        for (int k = 0; k < D; k++) row[k] = bf(w[k]) * bf(c->hidden_norm.w[k]), bias += (double)bf(w[k]) * bf(c->hidden_norm.b[k]);
+        for (int b = 0; b < nb; b++) {   // Q8_0: d = max |w| / 127, q = round(w / d)
+            float top = 0;
+            for (int k = 0; k < 32; k++) top = fmaxf(top, fabsf(row[b * 32 + k]));
+            uint16_t h = half(top / 127.0f);
+            float dv;
+            uint32_t f = h & 0x7C00u ? ((h & 0x8000u) << 16) | ((((h >> 10) & 31) + 112u) << 23) | ((h & 0x3FFu) << 13) : 0;
+            memcpy(&dv, &f, 4);
+            d[(size_t)o * nb + b] = h;
+            for (int k = 0; k < 32; k++) {
+                int v = dv > 0 ? (int)lrintf(row[b * 32 + k] / dv) : 0;
+                v = v > 127 ? 127 : v < -127 ? -127 : v;
+                q[(size_t)o * D + b * 32 + k] = (int8_t)v;
+                sum += v * (double)dv;   // (the row sum of the matrix the GPU has)
+            }
+        }
+        c->msum[o] = (float)sum, c->mbias[o] = (float)bias;
+    }
+    return 0;
+}
+
+void clef_rows(Clef* c, const float* x, const float* y, int n, int pos0) {
     int D = c->hidden, W = c->width;
     float* t = malloc(sizeof(float) * (size_t)n * D);
-    if (!t || pos0 < 0 || pos0 + n > c->n_tokens) {
+    if (!t || pos0 < 0 || pos0 + n > c->n_tokens || (y && !c->msum)) {
         free(t);
         return;
     }
-    norm(&c->hidden_norm, x, n, D, t);
-    lin(&c->memory, t, n, D, W, c->mem + (size_t)pos0 * W, 0);
-    norm(NULL, c->mem + (size_t)pos0 * W, n, W, c->z + (size_t)pos0 * W);
-    for (int r = 0; r < n; r++) {
+    float* m = c->mem + (size_t)pos0 * W;
+    if (y) {   // LayerNorm(x) = g (x - mean) / sd + b: memory = (y - mean * rowsum) / sd + W b
+        for (int r = 0; r < n; r++) {
+            const float* a = x + (size_t)r * D;
+            double mu = 0, v = 0;
+            for (int k = 0; k < D; k++) mu += a[k];
+            mu /= D;
+            for (int k = 0; k < D; k++) v += (a[k] - mu) * (a[k] - mu);
+            float inv = (float)(1.0 / sqrt(v / D + EPS));
+            for (int o = 0; o < W; o++)
+                m[(size_t)r * W + o] = (y[(size_t)r * W + o] - (float)mu * c->msum[o]) * inv + c->mbias[o];
+        }
+    } else {
+        norm(&c->hidden_norm, x, n, D, t);
+        lin(&c->memory, t, n, D, W, m, 0);
+    }
+    norm(NULL, m, n, W, c->z + (size_t)pos0 * W);
+    for (int r = 0; r < n; r++) {   // the spans' rows, and the last one, normalized as they are needed
         int p = pos0 + r, s = c->slot_of[p];
+        if (s < 0 && p != c->n_tokens - 1) continue;
+        if (y) norm(&c->hidden_norm, x + (size_t)r * D, 1, D, t + (size_t)r * D);
         if (s >= 0) axpy(1.0f, t + (size_t)r * D, c->acc + (size_t)s * D, D);
         if (p == c->n_tokens - 1) memcpy(c->glob, t + (size_t)r * D, sizeof(float) * D);
     }

@@ -424,6 +424,7 @@ static int load_model(ServerConfig* cfg, const char* id) {
     char first[64];
 #if defined(GARLIC_CLEF)
     eng.ctx_cap = 16384;   // (a decision prompt: encode_record's max_length)
+    server_clef_init(cfg, id);
 #else
     uint32_t cap;
     if (default_line(0, first, sizeof(first), &cap) && !strcmp(first, id)) eng.ctx_cap = cap;

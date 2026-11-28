@@ -52,6 +52,10 @@ typedef struct ServerConfig {
     int (*rerank)(struct ServerConfig* cfg, const char* query, const char* document, float* score, int* tokens);
 } ServerConfig;
 
+// Garlic Clef: the head of model id (MODELS_DIR/id/clef.bin), and its memory projection in the engine's GPU block (q8,
+// Engine.rows_mat) for the prompt's rows; before engine_ctx. 0 = done (else the projection runs on the CPU)
+int server_clef_init(ServerConfig* cfg, const char* id);
+
 // Listens on 0.0.0.0:SERVER_PORT until frame asks to leave (0), or -1 when it cannot listen (cfg->eng->error).
 // Calls engine_reset before listening; keeps nothing after it returns.
 int server_run(ServerConfig* cfg);

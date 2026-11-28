@@ -38,6 +38,7 @@ typedef struct {
     float* acc;         // per span: the sum of its normalized hidden states (hidden each)
     float* glob;        // the last position's normalized hidden state
     float *mem, *z;     // per position: memory_projection of it (width), and that LayerNorm'd without weights
+    float *msum, *mbias;  // clef_memory_q8: its matrix's row sums, and memory_projection of hidden_norm's bias (width)
     char error[160];
 } Clef;
 
@@ -55,8 +56,12 @@ int clef_load(Clef* c, const char* path);
 void clef_free(Clef* c);
 // A prompt of n_tokens positions whose spans are the questions' and their options': 0 = ready for its rows
 int clef_begin(Clef* c, int n_tokens, const ClefQuestion* q, int nq);
-// The final-norm hidden states of positions pos0 .. pos0 + n - 1 (n rows of hidden floats), in order
-void clef_rows(Clef* c, const float* x, int n, int pos0);
+// memory_projection with hidden_norm's weight folded in, W diag(g), in q8 (int8 [width][hidden], fp16 scales
+// [width][hidden / 32], as llama.cpp's Q8_0): for the GPU to give clef_rows y = that times each row. 0 = done
+int clef_memory_q8(Clef* c, int8_t* q, uint16_t* d);
+// The final-norm hidden states of positions pos0 .. pos0 + n - 1 (n rows of hidden floats), in order; y: the q8
+// matrix of clef_memory_q8 times them (n rows of width floats), NULL = memory_projection here
+void clef_rows(Clef* c, const float* x, const float* y, int n, int pos0);
 // After every position's row: each question's logits. 0 = done
 int clef_decide(Clef* c, ClefQuestion* q, int nq);
 

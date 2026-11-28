@@ -145,6 +145,11 @@ int engine_run(Engine* e, const uint32_t* t, int n, int pos0, float temperature,
 }
 
 int engine_head_row(const Engine* e, uint32_t token, float* dst) { (void)e, (void)token, (void)dst; return -1; }
+uint64_t engine_alloc(Engine* e, uint64_t size) { (void)e, (void)size; return 0; }
+uint32_t engine_add_matrix(Engine* e, uint64_t addr, uint32_t rows, uint32_t cols, uint64_t scales) {
+    (void)e, (void)addr, (void)rows, (void)cols, (void)scales;
+    return 0;
+}
 
 int spec_active(const Engine* e) { (void)e; return spec; }
 

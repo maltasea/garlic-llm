@@ -1,10 +1,12 @@
 """Clef-Flash's joint schema head in numpy, line by line as joint_schema_model.py JointSchemaHead.forward (keys and
 values projected, nothing folded), against chat/clef.c (tests/clef.c) on random hidden states.
 
-  .venv/bin/python pc/clef_ref.py wrk/clef/joint_head.safetensors models/ps4/clef-flash-artemis/clef.bin [tokens]
+  .venv/bin/python pc/clef_ref.py wrk/clef/joint_head.safetensors models/ps4/clef-flash-artemis/clef.bin [tokens] [--q8]
+      (--q8: the memory projection in q8, as the GPU gives it: clef_memory_q8)
 """
 import json
 import math
+import os
 import struct
 import subprocess
 import sys
@@ -108,7 +110,7 @@ def head(w, cfg, hidden, questions, lex):
 
 def main():
     st, binf = sys.argv[1], sys.argv[2]
-    S = int(sys.argv[3]) if len(sys.argv) > 3 else 300
+    S = int(sys.argv[3]) if len(sys.argv) > 3 and sys.argv[3].isdigit() else 300
     cfg = json.loads((Path(st).parent / "joint_head_config.json").read_text())
     w = load(st)
     rng = np.random.default_rng(1)
@@ -138,7 +140,8 @@ def main():
     exe = ROOT / "build" / "tests" / "clef"
     subprocess.run(["cc", "-O2", "-o", str(exe), str(ROOT / "tests" / "clef.c"), str(ROOT / "chat" / "clef.c"), "-lm"],
                    check=True)
-    r = subprocess.run([str(exe), binf, str(inp)], capture_output=True, text=True, check=True)
+    env = dict(os.environ, **({"CLEF_Q8": "1"} if "--q8" in sys.argv else {}))
+    r = subprocess.run([str(exe), binf, str(inp)], capture_output=True, text=True, check=True, env=env)
     sys.stderr.write(r.stderr)
     got = [np.array([float(v) for v in line.split()]) for line in r.stdout.strip().split("\n")]
     worst = 0.0
@@ -147,7 +150,7 @@ def main():
         worst = max(worst, float(np.abs(pa - pb).max()))
         print(f"question {i + 1}: ref {np.round(a, 4)}  clef.c {np.round(b, 4)}  probabilities {np.round(pa, 4)}")
     print(f"largest probability difference {worst:.2e}")
-    sys.exit(0 if worst < 1e-3 else 1)
+    sys.exit(0 if worst < (2e-2 if "--q8" in sys.argv else 1e-3) else 1)
 
 
 if __name__ == "__main__":

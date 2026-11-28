@@ -121,9 +121,11 @@ typedef struct {
     uint64_t tsc_freq;
     double last_gpu_seconds;
     // Set around engine_run (Clef's head, server.c): each prompt batch's final-norm rows, n x hidden floats at x
-    // (pos0: the first one's position), as soon as the batch is done. The prompt then goes in batches (n >= 4), with
-    // no MTP head running (its prompt pass may use the same rows).
-    void (*rows_fn)(void* user, const float* x, int n, int pos0);
+    // (pos0: the first one's position), as soon as the batch is done; with rows_mat (engine_add_matrix), also y = that
+    // matrix times each row (n x its rows floats), else y NULL. The prompt then goes in batches (n >= 4), with no MTP
+    // head running (its prompt pass may use the same rows).
+    void (*rows_fn)(void* user, const float* x, const float* y, int n, int pos0);
+    uint32_t rows_mat;
     void* rows_user;
     char error[160];
 } Engine;
@@ -150,6 +152,9 @@ uint32_t engine_token_of(const Engine* e, uint32_t row);
 int32_t engine_row_of(const Engine* e, uint32_t token);
 // The output embedding (lm_head) row of a token, dequantized into dst (hidden floats): q4s or q8. 0 = done
 int engine_head_row(const Engine* e, uint32_t token, float* dst);
+// A q8 matrix (fmt 9: int8 [rows][cols], then fp16 scales [rows][cols / 32] at addr + scales) in GPU memory of the
+// engine's block (engine_alloc) as one more tensor; its index, or 0 when rows % 64 or cols % 32
+uint32_t engine_add_matrix(Engine* e, uint64_t addr, uint32_t rows, uint32_t cols, uint64_t scales);
 // Forget the conversation: clears the Gated DeltaNet states (the KV cache is simply overwritten from position 0).
 void engine_reset(Engine* e);
 // The Gated DeltaNet states saved to GPU memory at buf (engine_state_size bytes; save 1) or put back from it

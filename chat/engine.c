@@ -325,8 +325,8 @@ static int load_kernels(Engine* e, const char* dir) {
             if (!strcmp(e->k[i].name, pf_names[j])) *pf_k[j] = &e->k[i];
         if (!*pf_k[j]) e->pf = 0;
     }
-    e->k_mm8r = NULL;   // (q8 matrices: their batched product, else the prompt token by token)
-    for (int i = 0; e->q8 && i < e->nk; i++)
+    e->k_mm8r = NULL;   // (q8 matrices: their batched product, else the prompt token by token; also engine_add_matrix's)
+    for (int i = 0; i < e->nk; i++)
         if (!strcmp(e->k[i].name, "mm_q8_rows")) e->k_mm8r = &e->k[i];
     if (e->q8 && !e->k_mm8r) e->pf = 0;
     {   // /data/garlic_pf.txt = 0: the prompt token by token again, without rebuilding (the context stays)
@@ -389,6 +389,7 @@ static int load_index(Engine* e, const char* dir) {
         b += (e->full_mask >> i & 1) || e->lfm ? 8 : 10;
     }
     e->t = calloc(e->n_tensors, sizeof(Tensor));
+    e->rows_mat = 0;   // (engine_add_matrix: after the model's tensors)
     for (uint32_t i = 0; i < e->n_tensors; i++) {
         const uint8_t* r = d + rec0 + i * 36;   // "<QQIIQI" records (pc/export_chat.py)
         memcpy(&e->t[i].off, r, 8);
@@ -833,6 +834,16 @@ int engine_head_row(const Engine* e, uint32_t token, float* dst) {
     return 0;
 }
 
+uint32_t engine_add_matrix(Engine* e, uint64_t addr, uint32_t rows, uint32_t cols, uint64_t scales) {
+    if (rows % 64 || cols % 32 || !e->k_mm8r) return 0;
+    Tensor* t = realloc(e->t, sizeof(Tensor) * (e->n_tensors + 1));
+    if (!t) return 0;
+    e->t = t;
+    t[e->n_tensors] = (Tensor){addr - (uint64_t)(uintptr_t)e->model, (uint64_t)rows * cols + (uint64_t)rows * cols / 16,
+                               rows, cols, scales, 9};
+    return e->n_tensors++;
+}
+
 int32_t engine_row_of(const Engine* e, uint32_t token) {
     if (!e->ids) return token < e->vocab ? (int32_t)token : -1;
     for (uint32_t r = 0; r < e->vocab; r++)
@@ -1138,8 +1149,10 @@ static void prefill(Engine* e, uint64_t stage, const uint32_t* tokens, uint32_t 
         dispatch(e, e->k_silur, args(e, "ppuu", e->pf_a, e->pf_h, e->inter, n), (n * e->inter + 255) / 256, 256);
         mmr(e, mlp + 1, e->pf_h, e->pf_x, n, 1);
     }
-    if (e->rows_fn)   // every row's final norm, for rows_fn once the batch is done
+    if (e->rows_fn) {   // every row's final norm (and rows_mat times it), for rows_fn once the batch is done
         dispatch(e, e->k_rmsr, args(e, "pppuf", e->pf_x, W(e, 1), e->pf_xn, H, (double)e->eps), n, 256);
+        if (e->rows_mat) mmr(e, e->rows_mat, e->pf_xn, e->pf_a, n, 0);
+    }
     if (sample) {   // as step(): the last token's final norm, the logits and the pick
         uint64_t xl = e->pf_x + (uint64_t)(n - 1) * H * 4;
         dispatch(e, e->k_rmsnorm, args(e, "pppuf", xl, W(e, 1), e->xn, H, (double)e->eps), 1, 256);
@@ -1368,7 +1381,9 @@ int engine_run(Engine* e, const uint32_t* tokens, int n, int pos0, float tempera
                 }
             if (submit_wait(e)) return -1;
             gpu += e->last_gpu_seconds;
-            if (e->rows_fn) e->rows_fn(e->rows_user, (const float*)(uintptr_t)e->pf_xn, k, pos0 + i0);
+            if (e->rows_fn)
+                e->rows_fn(e->rows_user, (const float*)(uintptr_t)e->pf_xn,
+                           e->rows_mat ? (const float*)(uintptr_t)e->pf_a : NULL, k, pos0 + i0);
         }
 #undef PF_SIZE
 #undef PF_FIRST
